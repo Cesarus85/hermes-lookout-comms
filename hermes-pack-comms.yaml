@@ -13,4 +13,4 @@ plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
     ref: "f3693c7115fb43e039573ce59c4f1eca0f6a461b"
   - repo: https://github.com/Cesarus85/hermes-proactive-comms
-    ref: "0000000000000000000000000000000000000000"
+    ref: "fdf7adb5ef14266bc622ab25212b6f177d3e6d9f"
