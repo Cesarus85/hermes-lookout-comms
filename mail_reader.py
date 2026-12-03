@@ -112,6 +112,7 @@ def read_mail_himalaya(
         str(cfg.max_messages),
         "--output",
         "json",
+        "--quiet",
     ]
     if cfg.account:
         cmd.extend(["--account", cfg.account])

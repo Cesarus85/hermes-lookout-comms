@@ -14,7 +14,8 @@ Streng **read-only** E-Mail- & Kalender-Companion-Plugin für **Hermes Agent** u
   * `himalaya` (`envelope list --output json`)
   * `gog` (`gmail search --gmail-no-send --enable-commands=gmail.search`)
   * `imap` (reine Python-Standardbibliothek `imaplib.IMAP4_SSL` + `BODY.PEEK`, Zugangsdaten nur über `.env`: `PROACTIVE_IMAP_HOST`, `PROACTIVE_IMAP_USER`, `PROACTIVE_IMAP_PASSWORD`)
-* **Kalender (`calendar.backend: auto | ics | gog`):**
+* **Kalender (`calendar.backend: auto | google_oauth | ics | gog`):**
+  * `google_oauth` (erkennt automatisch `<HERMES_HOME>/google_token.json` mit Calendar-Scope, führt Token-Refresh ausschließlich im RAM durch — ändert `google_token.json` niemals — und ruft streng nur HTTP `GET` auf Google Calendar API v3 auf)
   * `ics` (reiner stdlib RFC-5545-Parser für lokale `.ics`-Dateien oder read-only HTTPS-ICS-Feed über `.env`: `PROACTIVE_CALENDAR_ICS_URL` — klappt mit Google Calendar, iCloud, Nextcloud, Outlook!)
   * `gog` (`calendar events --enable-commands=calendar.events`)
 

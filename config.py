@@ -13,7 +13,7 @@ from typing import Any, Mapping, Optional, Tuple
 
 VALID_MODES = frozenset({"off", "shadow", "active"})
 VALID_MAIL_BACKENDS = frozenset({"auto", "himalaya", "gog", "imap"})
-VALID_CAL_BACKENDS = frozenset({"auto", "ics", "gog"})
+VALID_CAL_BACKENDS = frozenset({"auto", "google_oauth", "ics", "gog"})
 
 
 @dataclass(frozen=True)
@@ -33,8 +33,10 @@ class MailConfig:
 @dataclass(frozen=True)
 class CalendarConfig:
     enabled: bool = True
-    backend: str = "auto"           # auto | ics | gog
+    backend: str = "auto"           # auto | google_oauth | ics | gog
     account: str = ""               # gog account email
+    google_token_path: str = ""     # optional override; default auto-discovers <HERMES_HOME>/google_token.json
+    calendar_ids: Tuple[str, ...] = ("primary",)
     ics_paths: Tuple[str, ...] = ()
     ics_url_env: str = "PROACTIVE_CALENDAR_ICS_URL"
     lookahead_hours: int = 48
@@ -125,10 +127,14 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
     raw_cb = str(c.get("backend", "auto") or "auto").strip().lower()
     cal_backend = raw_cb if raw_cb in VALID_CAL_BACKENDS else "auto"
     ics_paths = tuple(str(p).strip() for p in (c.get("ics_paths") or ()) if str(p).strip())
+    raw_cal_ids = c.get("calendar_ids")
+    cal_ids = tuple(str(cid).strip() for cid in (raw_cal_ids or ("primary",)) if str(cid).strip()) or ("primary",)
     cal_cfg = CalendarConfig(
         enabled=_as_bool(c.get("enabled"), True),
         backend=cal_backend,
         account=str(c.get("account") or "").strip(),
+        google_token_path=str(c.get("google_token_path") or "").strip(),
+        calendar_ids=cal_ids,
         ics_paths=ics_paths,
         ics_url_env=str(c.get("ics_url_env") or "PROACTIVE_CALENDAR_ICS_URL").strip(),
         lookahead_hours=_as_int(c.get("lookahead_hours"), 48, minimum=1, maximum=336),

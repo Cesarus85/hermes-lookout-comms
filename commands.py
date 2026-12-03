@@ -9,7 +9,7 @@ import os
 from typing import Any, Callable, Optional
 
 from .analyzer import CommsFinding, analyze_comms
-from .calendar_reader import read_upcoming_events
+from .calendar_reader import read_upcoming_events, resolve_google_token_path
 from .config import VALID_MODES, CommsConfig
 from .mail_reader import find_binary, read_unread_mail
 from .store import CommsStore, format_timestamp
@@ -147,10 +147,16 @@ class CommsController:
                 count = self._store.clear_findings()
                 return f"{count} gespeicherte(r) Mail-/Kalender-Eintrag/Einträge geleert."
             return self.format_inbox()
-        if sub == "mail" and len(tokens) >= 2 and tokens[1].lower() in {"on", "off"}:
-            val = tokens[1].lower() == "on"
-            self._set_config("mail.enabled", val)
-            return f"Read-Only E-Mail-Scan ist jetzt **`{'an' if val else 'aus'}`**."
+        if sub == "mail" and len(tokens) >= 2:
+            action = tokens[1].lower()
+            if action in {"on", "off"}:
+                val = action == "on"
+                self._set_config("mail.enabled", val)
+                return f"Read-Only E-Mail-Scan ist jetzt **`{'an' if val else 'aus'}`**."
+            if action == "account" and len(tokens) >= 3:
+                acct = tokens[2].strip()
+                self._set_config("mail.account", "" if acct.lower() == "default" else acct)
+                return f"E-Mail-Account gesetzt auf **`{acct}`**."
         if sub == "calendar" and len(tokens) >= 2 and tokens[1].lower() in {"on", "off"}:
             val = tokens[1].lower() == "on"
             self._set_config("calendar.enabled", val)
@@ -210,15 +216,16 @@ class CommsController:
         has_gog = bool(find_binary("gog"))
         has_imap = bool(os.environ.get(cfg.mail.imap_host_env) and os.environ.get(cfg.mail.imap_user_env))
         has_ics_url = bool((os.environ.get(cfg.calendar.ics_url_env) or "").strip())
+        has_google_oauth = resolve_google_token_path(cfg.calendar) is not None
         return "\n".join([
             f"hermes-proactive-comms doctor (Profil: {self._profile_name_provider()})",
             f"  mode:                  {cfg.mode}",
             f"  data_dir:              {self._store.data_dir} (isolated plugin-data)",
             f"  proactive_core_bridge: {'connected' if self._has_proactive_core() else 'standalone (hermes-proactive not loaded)'}",
-            f"  mail_backends_found:   himalaya={has_him}, gog={has_gog}, imap_env={has_imap}",
-            f"  cal_backends_found:    ics_url_env={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
+            f"  mail_backends_found:   himalaya={has_him} (account={cfg.mail.account or 'default'}), gog={has_gog}, imap_env={has_imap}",
+            f"  cal_backends_found:    google_oauth={has_google_oauth}, ics_url_env={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
             f"  write_permissions:     NONE (strictly read-only: never sends mail, never sets \\Seen, never edits events)",
-            f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json untouched)",
+            f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json, google_token.json untouched)",
         ])
 
     def run_teardown(self, *, purge: bool = False) -> str:
@@ -243,7 +250,7 @@ class CommsController:
             "- `/comms mode <off|shadow|active>` — Modus umschalten (`active` leitet Funde an `hermes-proactive` weiter)",
             "- `/comms scan` — Read-Only Scan sofort ausführen",
             "- `/comms inbox [clear]` — letzte Funde anzeigen oder leeren",
-            "- `/comms mail <on|off>` | `/comms calendar <on|off>` — Quellen einzeln schalten",
+            "- `/comms mail <on|off|account <name>>` | `/comms calendar <on|off>` — Quellen & Account konfigurieren",
             "- `/comms doctor` — Backend- & Rechte-Diagnose",
         ])
 
