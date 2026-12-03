@@ -161,6 +161,18 @@ class CommsController:
             val = tokens[1].lower() == "on"
             self._set_config("calendar.enabled", val)
             return f"Read-Only Kalender-Scan ist jetzt **`{'an' if val else 'aus'}`**."
+        if sub == "interval":
+            if len(tokens) < 2:
+                return f"Aktuelles Scan-Intervall: `{self._get_config().interval_hours}h` (z. B. `/comms interval 0.5`)."
+            try:
+                hours = float(tokens[1].replace(",", "."))
+            except ValueError:
+                return "Bitte gib Stunden als Zahl an (z. B. `/comms interval 0.5` für 30 Min.)."
+            if hours < 0.25 or hours > 168.0:
+                return "Erlaubter Bereich: `0.25` (15 Min.) bis `168` Stunden."
+            self._set_config("interval_hours", hours)
+            mins = int(round(hours * 60))
+            return f"Scan-Intervall gesetzt auf **`{hours}h`** ({mins} Min.)."
         if sub == "doctor":
             return self.format_doctor()
         return self._format_help()
@@ -251,6 +263,7 @@ class CommsController:
             "- `/comms scan` — Read-Only Scan sofort ausführen",
             "- `/comms inbox [clear]` — letzte Funde anzeigen oder leeren",
             "- `/comms mail <on|off|account <name>>` | `/comms calendar <on|off>` — Quellen & Account konfigurieren",
+            "- `/comms interval <stunden>` — Scan-Intervall setzen (z. B. `0.5` = 30 Min.)",
             "- `/comms doctor` — Backend- & Rechte-Diagnose",
         ])
 

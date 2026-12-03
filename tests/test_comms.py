@@ -164,6 +164,12 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             res3 = ctrl.run_scan(force=True)
             self.assertEqual(len(res3.new_findings), 0)
             self.assertGreater(res3.skipped_duplicates, 0)
+
+            # Interval default is 0.5h and /comms interval accepts German comma
+            self.assertEqual(load_comms_config({}).interval_hours, 0.5)
+            out_iv = ctrl.handle_slash("interval 0,5")
+            self.assertIn("30 Min.", out_iv)
+            self.assertEqual(cfg_state["interval_hours"], 0.5)
             store.close()
 
     def test_google_oauth_calendar_refresh_in_memory_and_strict_get(self):

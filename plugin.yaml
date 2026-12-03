@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-proactive-comms
-version: "0.1.3"
+version: "0.1.4"
 label: "Hermes Proactive Mail & Calendar"
 description: >-
   Strictly read-only Email & Calendar companion plugin for Hermes Agent and
@@ -30,8 +30,8 @@ config_schema:
     description: "Operating mode: off | shadow | active"
   interval_hours:
     type: number
-    default: 4.0
-    description: "Idle-task scan cadence in hours (>= 1.0)"
+    default: 0.5
+    description: "Background scan cadence in hours (>= 0.25, e.g. 0.5 = 30 min)"
   mail:
     type: object
     description: "Read-only mail settings (enabled, backend: auto|himalaya|gog|imap, account, folder, lookback_hours)."

@@ -46,8 +46,8 @@ class CalendarConfig:
 @dataclass(frozen=True)
 class CommsConfig:
     mode: str = "shadow"
-    interval_hours: float = 4.0
-    min_idle_hours: float = 0.5
+    interval_hours: float = 0.5
+    min_idle_hours: float = 0.25
     max_findings_per_scan: int = 5
     mail: MailConfig = field(default_factory=MailConfig)
     calendar: CalendarConfig = field(default_factory=CalendarConfig)
@@ -143,8 +143,8 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
 
     return CommsConfig(
         mode=mode,
-        interval_hours=_as_float(data.get("interval_hours"), 4.0, minimum=1.0, maximum=168.0),
-        min_idle_hours=_as_float(data.get("min_idle_hours"), 0.5, minimum=0.25, maximum=48.0),
+        interval_hours=_as_float(data.get("interval_hours"), 0.5, minimum=0.25, maximum=168.0),
+        min_idle_hours=_as_float(data.get("min_idle_hours"), 0.25, minimum=0.05, maximum=48.0),
         max_findings_per_scan=_as_int(data.get("max_findings_per_scan"), 5, minimum=1, maximum=25),
         mail=mail_cfg,
         calendar=cal_cfg,
@@ -154,8 +154,8 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
 def read_comms_config_from_ctx(ctx: Any) -> CommsConfig:
     return load_comms_config({
         "mode": ctx.get_config("mode", "shadow"),
-        "interval_hours": ctx.get_config("interval_hours", 4.0),
-        "min_idle_hours": ctx.get_config("min_idle_hours", 0.5),
+        "interval_hours": ctx.get_config("interval_hours", 0.5),
+        "min_idle_hours": ctx.get_config("min_idle_hours", 0.25),
         "max_findings_per_scan": ctx.get_config("max_findings_per_scan", 5),
         "mail": ctx.get_config("mail", {}),
         "calendar": ctx.get_config("calendar", {}),
