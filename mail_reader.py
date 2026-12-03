@@ -1,0 +1,352 @@
+"""Strictly read-only email envelope readers (himalaya, gog, stdlib IMAP PEEK).
+
+Invariants:
+- NEVER sends, drafts, deletes, moves, or modifies messages.
+- NEVER sets the ``\\Seen`` flag (``himalaya envelope list`` and ``IMAP BODY.PEEK`` are
+  strictly non-mutating; ``gog`` is invoked with ``--gmail-no-send`` and
+  ``--enable-commands=gmail.search``).
+- Never shells out via ``shell=True``; always uses fixed argv lists and timeouts.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
+import imaplib
+import json
+import os
+import shutil
+import subprocess
+from typing import Any, Optional
+
+from .config import MailConfig
+
+_EXTRA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+
+
+@dataclass(frozen=True)
+class MailEnvelope:
+    msg_id: str
+    sender: str
+    subject: str
+    received_at: Optional[datetime]
+    unread: bool
+    source_backend: str
+
+
+def find_binary(name: str) -> Optional[str]:
+    found = shutil.which(name)
+    if found:
+        return found
+    for directory in _EXTRA_BIN_DIRS:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def read_unread_mail(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[list[MailEnvelope], str, Optional[str]]:
+    """Fetch recent unread mail envelopes read-only.
+
+    Returns ``(envelopes, backend_used, optional_error)``.
+    """
+    if not cfg.enabled:
+        return [], "disabled", None
+    now = now_dt or datetime.now().astimezone()
+    environ = env if env is not None else os.environ
+
+    order: list[str]
+    if cfg.backend != "auto":
+        order = [cfg.backend]
+    else:
+        order = []
+        if environ.get(cfg.imap_host_env) and environ.get(cfg.imap_user_env) and environ.get(cfg.imap_pass_env):
+            order.append("imap")
+        if find_binary("himalaya"):
+            order.append("himalaya")
+        if find_binary("gog"):
+            order.append("gog")
+
+    if not order:
+        return [], "none", "Kein E-Mail-Backend konfiguriert/gefunden (himalaya, gog oder PROACTIVE_IMAP_*)."
+
+    last_err: Optional[str] = None
+    for backend in order:
+        if backend == "imap":
+            items, err = read_mail_imap(cfg, now_dt=now, env=environ)
+        elif backend == "himalaya":
+            items, err = read_mail_himalaya(cfg, now_dt=now)
+        elif backend == "gog":
+            items, err = read_mail_gog(cfg, now_dt=now)
+        else:
+            continue
+        if err is None:
+            return items, backend, None
+        last_err = f"{backend}: {err}"
+
+    return [], order[0], last_err
+
+
+def read_mail_himalaya(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> tuple[list[MailEnvelope], Optional[str]]:
+    binary = find_binary("himalaya")
+    if not binary:
+        return [], "himalaya binary not found"
+    cmd = [
+        binary,
+        "envelope",
+        "list",
+        "--folder",
+        cfg.folder,
+        "--page-size",
+        str(cfg.max_messages),
+        "--output",
+        "json",
+    ]
+    if cfg.account:
+        cmd.extend(["--account", cfg.account])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], str(exc)
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return [], err_text[:220]
+    return parse_himalaya_envelopes(proc.stdout, lookback_hours=cfg.lookback_hours, now_dt=now_dt), None
+
+
+def parse_himalaya_envelopes(
+    raw_json: str,
+    *,
+    lookback_hours: int = 48,
+    now_dt: Optional[datetime] = None,
+) -> list[MailEnvelope]:
+    now = now_dt or datetime.now().astimezone()
+    cutoff = now - timedelta(hours=max(1, lookback_hours))
+    try:
+        data = json.loads(raw_json or "[]")
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+
+    out: list[MailEnvelope] = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        flags = row.get("flags") or []
+        flags_lower = {str(f).strip().lower() for f in flags} if isinstance(flags, list) else set()
+        unread = "seen" not in flags_lower
+        if not unread:
+            continue
+        dt = _parse_mail_date(row.get("date"), default_tz=now.tzinfo or timezone.utc)
+        if dt is not None and dt < cutoff:
+            continue
+        sender = _format_himalaya_addr(row.get("from"))
+        subject = str(row.get("subject") or "").strip()
+        msg_id = str(row.get("id") or "")
+        out.append(MailEnvelope(
+            msg_id=msg_id,
+            sender=sender,
+            subject=subject,
+            received_at=dt,
+            unread=True,
+            source_backend="himalaya",
+        ))
+    return out
+
+
+def read_mail_gog(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> tuple[list[MailEnvelope], Optional[str]]:
+    binary = find_binary("gog")
+    if not binary:
+        return [], "gog binary not found"
+    days = max(1, (cfg.lookback_hours + 23) // 24)
+    cmd = [
+        binary,
+        "gmail",
+        "search",
+        f"is:unread newer_than:{days}d",
+        "--max",
+        str(cfg.max_messages),
+        "--json",
+        "--results-only",
+        "--gmail-no-send",
+        "--enable-commands=gmail.search",
+    ]
+    if cfg.account:
+        cmd.extend(["--account", cfg.account])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], str(exc)
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return [], err_text[:220]
+    return parse_gog_gmail(proc.stdout, now_dt=now_dt), None
+
+
+def parse_gog_gmail(raw_json: str, *, now_dt: Optional[datetime] = None) -> list[MailEnvelope]:
+    now = now_dt or datetime.now().astimezone()
+    try:
+        data = json.loads(raw_json or "[]")
+    except ValueError:
+        return []
+    items = data if isinstance(data, list) else (data.get("threads") or data.get("messages") or [] if isinstance(data, dict) else [])
+    out: list[MailEnvelope] = []
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        dt = _parse_mail_date(row.get("date") or row.get("internalDate"), default_tz=now.tzinfo or timezone.utc)
+        out.append(MailEnvelope(
+            msg_id=str(row.get("id") or row.get("threadId") or ""),
+            sender=str(row.get("from") or row.get("sender") or "").strip(),
+            subject=str(row.get("subject") or "").strip(),
+            received_at=dt,
+            unread=True,
+            source_backend="gog",
+        ))
+    return out
+
+
+def read_mail_imap(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[list[MailEnvelope], Optional[str]]:
+    environ = env if env is not None else os.environ
+    host = str(environ.get(cfg.imap_host_env) or "").strip()
+    user = str(environ.get(cfg.imap_user_env) or "").strip()
+    password = str(environ.get(cfg.imap_pass_env) or "").strip()
+    if not (host and user and password):
+        return [], f"missing env vars ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
+
+    now = now_dt or datetime.now().astimezone()
+    cutoff = now - timedelta(hours=max(1, cfg.lookback_hours))
+    conn: Optional[imaplib.IMAP4_SSL] = None
+    try:
+        conn = imaplib.IMAP4_SSL(host, timeout=15)
+        conn.login(user, password)
+        status, _ = conn.select(cfg.folder, readonly=True)
+        if status != "OK":
+            return [], f"could not open folder {cfg.folder!r} read-only"
+        status, data = conn.search(None, "UNSEEN")
+        if status != "OK" or not data or not data[0]:
+            return [], None
+        msg_ids = data[0].split()[-cfg.max_messages:]
+        envelopes: list[MailEnvelope] = []
+        for raw_id in reversed(msg_ids):
+            st, fetched = conn.fetch(raw_id, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+            if st != "OK" or not fetched:
+                continue
+            header_bytes = b""
+            for part in fetched:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    header_bytes = bytes(part[1])
+                    break
+            sender, subject, dt = _parse_rfc822_headers(header_bytes, default_tz=now.tzinfo or timezone.utc)
+            if dt is not None and dt < cutoff:
+                continue
+            envelopes.append(MailEnvelope(
+                msg_id=raw_id.decode("ascii", errors="ignore"),
+                sender=sender,
+                subject=subject,
+                received_at=dt,
+                unread=True,
+                source_backend="imap",
+            ))
+        return envelopes, None
+    except Exception as exc:
+        return [], str(exc)[:220]
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+
+def _format_himalaya_addr(raw: Any) -> str:
+    if isinstance(raw, dict):
+        name = str(raw.get("name") or "").strip()
+        addr = str(raw.get("addr") or raw.get("email") or "").strip()
+        if name and addr:
+            return f"{name} <{addr}>"
+        return addr or name
+    return str(raw or "").strip()
+
+
+def _decode_mime_header(value: str) -> str:
+    if not value:
+        return ""
+    parts: list[str] = []
+    for chunk, charset in decode_header(value):
+        if isinstance(chunk, bytes):
+            parts.append(chunk.decode(charset or "utf-8", errors="replace"))
+        else:
+            parts.append(str(chunk))
+    return "".join(parts).strip()
+
+
+def _parse_rfc822_headers(raw: bytes, *, default_tz: Any) -> tuple[str, str, Optional[datetime]]:
+    text = raw.decode("utf-8", errors="replace")
+    headers: dict[str, str] = {}
+    current_key = ""
+    for line in text.splitlines():
+        if line.startswith((" ", "\t")) and current_key:
+            headers[current_key] = f"{headers[current_key]} {line.strip()}".strip()
+        elif ":" in line:
+            k, v = line.split(":", 1)
+            current_key = k.strip().lower()
+            headers[current_key] = v.strip()
+    sender = _decode_mime_header(headers.get("from", ""))
+    subject = _decode_mime_header(headers.get("subject", ""))
+    dt = _parse_mail_date(headers.get("date"), default_tz=default_tz)
+    return sender, subject, dt
+
+
+def _parse_mail_date(raw: Any, *, default_tz: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=default_tz)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=default_tz)
+    except (TypeError, ValueError, IndexError):
+        return None

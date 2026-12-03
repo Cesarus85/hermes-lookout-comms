@@ -1,0 +1,16 @@
+# Declarative Hermes Plugin Pack: Proactivity + Read-Only Mail & Calendar
+# Install on any profile or Hermes installation via:
+#   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive-comms/main/hermes-pack-comms.yaml
+pack_version: 1
+name: hermes-proactivity-comms-pack
+version: "0.1.0"
+author: "Stefan Maier (Cesarus85)"
+description: >-
+  Komplett-Paket: Spurlos an- und abschaltbare Proaktivität (hermes-proactive)
+  plus streng read-only E-Mail- & Kalender-Scanner (hermes-proactive-comms).
+  Beide Plugins starten sicher im Shadow-Mode.
+plugins:
+  - repo: https://github.com/Cesarus85/hermes-proactive
+    ref: "f3693c7115fb43e039573ce59c4f1eca0f6a461b"
+  - repo: https://github.com/Cesarus85/hermes-proactive-comms
+    ref: "0000000000000000000000000000000000000000"

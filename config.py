@@ -1,0 +1,156 @@
+"""Typed configuration for hermes-proactive-comms.
+
+Defaults to ``shadow`` mode so installing or enabling the plugin never emits
+live notifications until the user explicitly switches to ``active``.
+Secrets (IMAP passwords, private ICS URLs) are NEVER stored in ``config.yaml``;
+they are read strictly from environment / ``.env`` variables.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional, Tuple
+
+VALID_MODES = frozenset({"off", "shadow", "active"})
+VALID_MAIL_BACKENDS = frozenset({"auto", "himalaya", "gog", "imap"})
+VALID_CAL_BACKENDS = frozenset({"auto", "ics", "gog"})
+
+
+@dataclass(frozen=True)
+class MailConfig:
+    enabled: bool = True
+    backend: str = "auto"           # auto | himalaya | gog | imap
+    account: str = ""               # himalaya account name or gog email
+    folder: str = "INBOX"
+    lookback_hours: int = 48
+    max_messages: int = 25
+    ignore_senders: Tuple[str, ...] = ()
+    imap_host_env: str = "PROACTIVE_IMAP_HOST"
+    imap_user_env: str = "PROACTIVE_IMAP_USER"
+    imap_pass_env: str = "PROACTIVE_IMAP_PASSWORD"
+
+
+@dataclass(frozen=True)
+class CalendarConfig:
+    enabled: bool = True
+    backend: str = "auto"           # auto | ics | gog
+    account: str = ""               # gog account email
+    ics_paths: Tuple[str, ...] = ()
+    ics_url_env: str = "PROACTIVE_CALENDAR_ICS_URL"
+    lookahead_hours: int = 48
+    min_buffer_minutes: int = 15
+
+
+@dataclass(frozen=True)
+class CommsConfig:
+    mode: str = "shadow"
+    interval_hours: float = 4.0
+    min_idle_hours: float = 0.5
+    max_findings_per_scan: int = 5
+    mail: MailConfig = field(default_factory=MailConfig)
+    calendar: CalendarConfig = field(default_factory=CalendarConfig)
+
+    @property
+    def is_off(self) -> bool:
+        return self.mode == "off"
+
+    @property
+    def is_shadow(self) -> bool:
+        return self.mode == "shadow"
+
+    @property
+    def is_active(self) -> bool:
+        return self.mode == "active"
+
+
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def _as_int(val: Any, default: int, *, minimum: int = 0, maximum: int = 1000) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _as_float(val: Any, default: float, *, minimum: float = 0.25, maximum: float = 168.0) -> float:
+    if isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _as_map(val: Any) -> Mapping[str, Any]:
+    return val if isinstance(val, Mapping) else {}
+
+
+def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
+    data = _as_map(raw)
+    raw_mode = str(data.get("mode", "shadow") or "shadow").strip().lower()
+    mode = raw_mode if raw_mode in VALID_MODES else "shadow"
+
+    m = _as_map(data.get("mail"))
+    raw_mb = str(m.get("backend", "auto") or "auto").strip().lower()
+    mail_backend = raw_mb if raw_mb in VALID_MAIL_BACKENDS else "auto"
+    ignore = tuple(str(s).strip().lower() for s in (m.get("ignore_senders") or ()) if str(s).strip())
+    mail_cfg = MailConfig(
+        enabled=_as_bool(m.get("enabled"), True),
+        backend=mail_backend,
+        account=str(m.get("account") or "").strip(),
+        folder=str(m.get("folder") or "INBOX").strip() or "INBOX",
+        lookback_hours=_as_int(m.get("lookback_hours"), 48, minimum=1, maximum=336),
+        max_messages=_as_int(m.get("max_messages"), 25, minimum=1, maximum=100),
+        ignore_senders=ignore,
+        imap_host_env=str(m.get("imap_host_env") or "PROACTIVE_IMAP_HOST").strip(),
+        imap_user_env=str(m.get("imap_user_env") or "PROACTIVE_IMAP_USER").strip(),
+        imap_pass_env=str(m.get("imap_pass_env") or "PROACTIVE_IMAP_PASSWORD").strip(),
+    )
+
+    c = _as_map(data.get("calendar"))
+    raw_cb = str(c.get("backend", "auto") or "auto").strip().lower()
+    cal_backend = raw_cb if raw_cb in VALID_CAL_BACKENDS else "auto"
+    ics_paths = tuple(str(p).strip() for p in (c.get("ics_paths") or ()) if str(p).strip())
+    cal_cfg = CalendarConfig(
+        enabled=_as_bool(c.get("enabled"), True),
+        backend=cal_backend,
+        account=str(c.get("account") or "").strip(),
+        ics_paths=ics_paths,
+        ics_url_env=str(c.get("ics_url_env") or "PROACTIVE_CALENDAR_ICS_URL").strip(),
+        lookahead_hours=_as_int(c.get("lookahead_hours"), 48, minimum=1, maximum=336),
+        min_buffer_minutes=_as_int(c.get("min_buffer_minutes"), 15, minimum=0, maximum=180),
+    )
+
+    return CommsConfig(
+        mode=mode,
+        interval_hours=_as_float(data.get("interval_hours"), 4.0, minimum=1.0, maximum=168.0),
+        min_idle_hours=_as_float(data.get("min_idle_hours"), 0.5, minimum=0.25, maximum=48.0),
+        max_findings_per_scan=_as_int(data.get("max_findings_per_scan"), 5, minimum=1, maximum=25),
+        mail=mail_cfg,
+        calendar=cal_cfg,
+    )
+
+
+def read_comms_config_from_ctx(ctx: Any) -> CommsConfig:
+    return load_comms_config({
+        "mode": ctx.get_config("mode", "shadow"),
+        "interval_hours": ctx.get_config("interval_hours", 4.0),
+        "min_idle_hours": ctx.get_config("min_idle_hours", 0.5),
+        "max_findings_per_scan": ctx.get_config("max_findings_per_scan", 5),
+        "mail": ctx.get_config("mail", {}),
+        "calendar": ctx.get_config("calendar", {}),
+    })

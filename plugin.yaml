@@ -1,0 +1,39 @@
+manifest_version: 2
+name: hermes-proactive-comms
+version: "0.1.0"
+label: "Hermes Proactive Mail & Calendar"
+description: >-
+  Strictly read-only Email & Calendar companion plugin for Hermes Agent and
+  hermes-proactive. Scans unread mail envelopes (himalaya, gog --gmail-no-send,
+  or stdlib IMAP PEEK — never marks read or sends) and upcoming calendar events
+  (stdlib ICS feed/file or gog calendar read-only) for genuine action items,
+  schedule clashes, and mail-vs-calendar conflicts. Emits findings on the Hermes
+  plugin event bus (hermes-proactive-comms:finding) and starts safely in shadow
+  mode with full zero-residue teardown.
+author: "Stefan Maier (Cesarus85)"
+license: MIT
+requires_hermes: ">=0.23.0"
+kind: standalone
+tags:
+  - proactivity
+  - email
+  - calendar
+  - read-only
+emits:
+  - finding
+provides_hooks: []
+config_schema:
+  mode:
+    type: string
+    default: shadow
+    description: "Operating mode: off | shadow | active"
+  interval_hours:
+    type: number
+    default: 4.0
+    description: "Idle-task scan cadence in hours (>= 1.0)"
+  mail:
+    type: object
+    description: "Read-only mail settings (enabled, backend: auto|himalaya|gog|imap, account, folder, lookback_hours)."
+  calendar:
+    type: object
+    description: "Read-only calendar settings (enabled, backend: auto|ics|gog, account, ics_paths, lookahead_hours, min_buffer_minutes)."
