@@ -108,6 +108,8 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             MailEnvelope("m3", "Praxis <praxis@mueller.de>", "Zahnarzt Termin verschoben auf 16:00", self.now, True, "himalaya"),
             # Human actionable mail
             MailEnvelope("m4", "Steuerberater <sb@kanzlei.de>", "Bitte um Rückmeldung zur Frist", self.now, True, "himalaya"),
+            # Appointment mail -> MUST recommend Calendar first!
+            MailEnvelope("m5", "Praxis <info@hautarzt.de>", "Termin Hautarzt am Donnerstag", self.now, True, "himalaya"),
         ]
         findings = analyze_comms(mails=mails, events=events, min_buffer_minutes=15, now_dt=self.now)
         sources = [f.source for f in findings]
@@ -117,6 +119,9 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         self.assertTrue(any("Termin-Überschneidung" in t for t in titles))
         self.assertTrue(any("Check-in für Ihren Flug" in t for t in titles))
         self.assertTrue(any("Rückmeldung zur Frist" in t for t in titles))
+        appt_findings = [f for f in findings if "Termin Hautarzt" in f.title]
+        self.assertEqual(len(appt_findings), 1)
+        self.assertIn("Zuerst im Kalender", appt_findings[0].suggested_action)
         # Newsletter completely filtered out!
         self.assertFalse(any("Rabatt" in t for t in titles))
 

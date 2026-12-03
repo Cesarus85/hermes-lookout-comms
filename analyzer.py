@@ -53,6 +53,12 @@ _IMPORTANT_EVENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_APPOINTMENT_MAIL_RE = re.compile(
+    r"\b(?:termin|terminbestätigung|terminänderung|zahnarzt|arzt|friseur|meeting|"
+    r"treffen|einladung|appointment|flug|flight|buchung|booking|werkstatt|tüv|elternabend)\b",
+    re.IGNORECASE,
+)
+
 _STOPWORDS = frozenset({
     "der", "die", "das", "und", "oder", "mit", "von", "für", "auf", "bei", "nach", "vor",
     "zum", "zur", "termin", "meeting", "einladung", "verschoben", "abgesagt", "neuer",
@@ -195,13 +201,19 @@ def analyze_comms(
         if not (is_tx_urgent or is_actionable):
             continue
 
+        is_appointment = bool(_APPOINTMENT_MAIL_RE.search(mail.subject))
+        action = (
+            "Zuerst im Kalender prüfen/eintragen (und bei Bedarf Erinnerung oder Notiz im Family Brain ergänzen)."
+            if is_appointment
+            else "Im Chat zusammenfassen lassen, beantworten oder eine Nachfass-Erinnerung anlegen."
+        )
         fp = _sha(f"mail:{mail.source_backend}:{mail.msg_id or mail.subject.lower()}")
         findings.append(CommsFinding(
             fingerprint=fp,
             source="mail",
             title=f"Wichtige Mail: {mail.subject[:65] or '(Ohne Betreff)'}",
             reason=f"Ungelesene Mail von {_short_sender(mail.sender)} (via {mail.source_backend}, ungelesen belassen).",
-            suggested_action="Im Chat zusammenfassen lassen, beantworten oder eine Nachfass-Erinnerung anlegen.",
+            suggested_action=action,
             match_text=f"unread mail {mail.sender} {mail.subject}",
         ))
 
