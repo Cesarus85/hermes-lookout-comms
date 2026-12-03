@@ -96,6 +96,9 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         mails = parse_himalaya_envelopes(raw, lookback_hours=48, now_dt=self.now)
         self.assertEqual(len(mails), 1)
         self.assertEqual(mails[0].msg_id, "10")
+        # Leading warning line before JSON array is tolerated cleanly
+        noisy = "WARN rust_tls: minor notice\n" + raw
+        self.assertEqual(len(parse_himalaya_envelopes(noisy, lookback_hours=48, now_dt=self.now)), 1)
 
     def test_analyzer_wired_clash_and_newsletter_filtering(self):
         events = parse_ics_text(SAMPLE_ICS, now_dt=self.now, lookahead_hours=48)

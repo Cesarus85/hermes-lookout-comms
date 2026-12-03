@@ -15,7 +15,7 @@ from .commands import CommsController
 from .config import CommsConfig, read_comms_config_from_ctx
 from .store import CommsStore
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 
 def register(ctx: Any) -> None:

@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 
 from .config import CalendarConfig
-from .mail_reader import find_binary
+from .mail_reader import find_binary, loads_json_tolerant
 
 
 @dataclass(frozen=True)
@@ -393,10 +393,7 @@ def parse_gog_events(
     now = now_dt or datetime.now().astimezone()
     tz = now.tzinfo or timezone.utc
     horizon = now + timedelta(hours=max(1, lookahead_hours))
-    try:
-        data = json.loads(raw_json or "[]")
-    except ValueError:
-        return []
+    data = loads_json_tolerant(raw_json, default=[])
     items = data if isinstance(data, list) else (data.get("items") or data.get("events") or [] if isinstance(data, dict) else [])
     events: list[CalendarEvent] = []
     for row in items:

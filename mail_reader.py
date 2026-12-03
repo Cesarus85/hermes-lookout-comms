@@ -133,6 +133,24 @@ def read_mail_himalaya(
     return parse_himalaya_envelopes(proc.stdout, lookback_hours=cfg.lookback_hours, now_dt=now_dt), None
 
 
+def loads_json_tolerant(raw_json: str, default: Any = None) -> Any:
+    """Parse JSON while tolerating leading CLI log/warning lines before ``[`` or ``{``."""
+    text = (raw_json or "").strip()
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for idx, ch in enumerate(text):
+        if ch in "[{":
+            try:
+                return json.loads(text[idx:])
+            except ValueError:
+                continue
+    return default
+
+
 def parse_himalaya_envelopes(
     raw_json: str,
     *,
@@ -141,10 +159,7 @@ def parse_himalaya_envelopes(
 ) -> list[MailEnvelope]:
     now = now_dt or datetime.now().astimezone()
     cutoff = now - timedelta(hours=max(1, lookback_hours))
-    try:
-        data = json.loads(raw_json or "[]")
-    except ValueError:
-        return []
+    data = loads_json_tolerant(raw_json, default=[])
     if not isinstance(data, list):
         return []
 
