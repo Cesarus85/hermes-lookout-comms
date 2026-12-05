@@ -24,6 +24,7 @@ class MailConfig:
     folder: str = "INBOX"
     lookback_hours: int = 48
     max_messages: int = 25
+    realtime_idle: bool = False     # RFC 2177 IMAP IDLE (EXAMINE readonly=True)
     ignore_senders: Tuple[str, ...] = ()
     imap_host_env: str = "PROACTIVE_IMAP_HOST"
     imap_user_env: str = "PROACTIVE_IMAP_USER"
@@ -117,6 +118,7 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
         folder=str(m.get("folder") or "INBOX").strip() or "INBOX",
         lookback_hours=_as_int(m.get("lookback_hours"), 48, minimum=1, maximum=336),
         max_messages=_as_int(m.get("max_messages"), 25, minimum=1, maximum=100),
+        realtime_idle=_as_bool(m.get("realtime_idle"), False),
         ignore_senders=ignore,
         imap_host_env=str(m.get("imap_host_env") or "PROACTIVE_IMAP_HOST").strip(),
         imap_user_env=str(m.get("imap_user_env") or "PROACTIVE_IMAP_USER").strip(),

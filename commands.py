@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 from .analyzer import CommsFinding, analyze_comms
 from .calendar_reader import read_upcoming_events, resolve_google_token_path
 from .config import VALID_MODES, CommsConfig
+from .imap_idle import IdleWatcherSnapshot
 from .mail_reader import find_binary, read_unread_mail
 from .store import CommsStore, format_timestamp
 
@@ -42,6 +43,8 @@ class CommsController:
         mail_reader: Callable[..., Any] = read_unread_mail,
         calendar_reader: Callable[..., Any] = read_upcoming_events,
         now_provider: Optional[Callable[[], datetime]] = None,
+        sync_realtime: Optional[Callable[[], None]] = None,
+        idle_snapshot_provider: Optional[Callable[[], IdleWatcherSnapshot]] = None,
     ) -> None:
         self._store = store
         self._get_config = get_config
@@ -52,6 +55,8 @@ class CommsController:
         self._mail_reader = mail_reader
         self._calendar_reader = calendar_reader
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
+        self._sync_realtime = sync_realtime
+        self._idle_snapshot_provider = idle_snapshot_provider
 
     def run_idle_tick(self, _run: Any = None) -> Optional[str]:
         cfg = self._get_config()
@@ -152,11 +157,15 @@ class CommsController:
             if action in {"on", "off"}:
                 val = action == "on"
                 self._set_config("mail.enabled", val)
+                self._trigger_realtime_sync()
                 return f"Read-Only E-Mail-Scan ist jetzt **`{'an' if val else 'aus'}`**."
             if action == "account" and len(tokens) >= 3:
                 acct = tokens[2].strip()
                 self._set_config("mail.account", "" if acct.lower() == "default" else acct)
+                self._trigger_realtime_sync()
                 return f"E-Mail-Account gesetzt auf **`{acct}`**."
+        if sub == "realtime":
+            return self._handle_realtime(tokens[1:])
         if sub == "calendar" and len(tokens) >= 2 and tokens[1].lower() in {"on", "off"}:
             val = tokens[1].lower() == "on"
             self._set_config("calendar.enabled", val)
@@ -177,10 +186,49 @@ class CommsController:
             return self.format_doctor()
         return self._format_help()
 
+    def _trigger_realtime_sync(self) -> None:
+        if self._sync_realtime is not None:
+            try:
+                self._sync_realtime()
+            except Exception:
+                pass
+
+    def _handle_realtime(self, args: list[str]) -> str:
+        cfg = self._get_config()
+        if not args or args[0].lower() == "status":
+            return f"Echtzeit-Mail (`IMAP IDLE`, EXAMINE read-only): {self._format_realtime_summary(cfg)}"
+        action = args[0].lower()
+        if action not in {"on", "off"}:
+            return "Nutzung: `/comms realtime on | off | status`"
+        enabled = action == "on"
+        self._set_config("mail.realtime_idle", enabled)
+        self._trigger_realtime_sync()
+        if enabled:
+            return (
+                "Echtzeit-Überwachung (**`IMAP IDLE`**, streng read-only via `EXAMINE INBOX`) ist jetzt **`an`**.\n"
+                "Neue Mails werden innerhalb weniger Sekunden erkannt (0 LLM-Tokens im Ruhezustand; "
+                "der reguläre Intervall-Scan läuft weiter als Fallback für Kalender & Reconnects)."
+            )
+        return "Echtzeit-Überwachung (`IMAP IDLE`) ist jetzt **`aus`** (regulärer Intervall-Scan läuft weiter)."
+
+    def _format_realtime_summary(self, cfg: CommsConfig) -> str:
+        if not cfg.mail.realtime_idle:
+            return "`aus`"
+        snap = self._idle_snapshot_provider() if self._idle_snapshot_provider else None
+        if snap is None:
+            return "`an` (konfiguriert)"
+        if snap.connected:
+            return f"`an` (verbunden: `{snap.host}` via `{snap.source}`, Events: `{snap.events_seen}`)"
+        if snap.running:
+            err = f", Hinweis: {snap.last_error[:90]}" if snap.last_error else ""
+            return f"`an` (verbindet…{err})"
+        return "`an` (wartet auf Modus `shadow`/`active`)"
+
     def _switch_mode(self, new_mode: str) -> str:
         if new_mode not in VALID_MODES:
             return f"Unbekannter Modus `{new_mode}`. Erlaubt: `off`, `shadow`, `active`."
         self._set_config("mode", new_mode)
+        self._trigger_realtime_sync()
         if new_mode == "active":
             bridge = "verbunden mit `hermes-proactive`" if self._has_proactive_core() else "standalone (`/comms inbox`)"
             return f"hermes-proactive-comms ist jetzt **`active`** ({bridge})."
@@ -193,8 +241,9 @@ class CommsController:
             f"**hermes-proactive-comms** (Profil `{self._profile_name_provider()}`)",
             f"- Modus: `{cfg.mode}` | Event-Bridge: {bridge}",
             f"- E-Mail (read-only): `{'an' if cfg.mail.enabled else 'aus'}` (Backend={cfg.mail.backend}, Account={cfg.mail.account or 'default'})",
+            f"- Echtzeit-Mail (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
             f"- Kalender (read-only): `{'an' if cfg.calendar.enabled else 'aus'}` (Backend={cfg.calendar.backend}, Lookahead={cfg.calendar.lookahead_hours}h)",
-            f"- Gespeicherte Funde: `{self._store.count_findings()}` | Intervall: `{cfg.interval_hours}h`",
+            f"- Gespeicherte Funde: `{self._store.count_findings()}` | Fallback-Intervall: `{cfg.interval_hours}h`",
         ])
 
     def format_scan(self, res: CommsScanResult) -> str:
@@ -263,6 +312,7 @@ class CommsController:
             "- `/comms scan` — Read-Only Scan sofort ausführen",
             "- `/comms inbox [clear]` — letzte Funde anzeigen oder leeren",
             "- `/comms mail <on|off|account <name>>` | `/comms calendar <on|off>` — Quellen & Account konfigurieren",
+            "- `/comms realtime <on|off|status>` — Echtzeit-Mail via `IMAP IDLE` (`EXAMINE INBOX`, read-only)",
             "- `/comms interval <stunden>` — Scan-Intervall setzen (z. B. `0.5` = 30 Min.)",
             "- `/comms doctor` — Backend- & Rechte-Diagnose",
         ])
@@ -277,6 +327,8 @@ class CommsController:
         sub.add_parser("inbox", help="Show recorded mail/calendar findings")
         p_mode = sub.add_parser("mode", help="Switch mode (off | shadow | active)")
         p_mode.add_argument("value", choices=sorted(VALID_MODES))
+        p_rt = sub.add_parser("realtime", help="Toggle read-only IMAP IDLE realtime watcher (on | off | status)")
+        p_rt.add_argument("value", nargs="?", default="status", choices=["on", "off", "status"])
         p_td = sub.add_parser("teardown", help="Cleanly reset and optionally purge plugin data")
         p_td.add_argument("--purge", action="store_true", help="Delete plugin-data/hermes-proactive-comms/")
 
@@ -296,6 +348,9 @@ class CommsController:
             return 0
         if cmd == "mode":
             print(self._switch_mode(str(args.value)))
+            return 0
+        if cmd == "realtime":
+            print(self._handle_realtime([str(getattr(args, "value", "status"))]))
             return 0
         if cmd == "teardown":
             print(self.run_teardown(purge=bool(getattr(args, "purge", False))))

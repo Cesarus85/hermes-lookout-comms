@@ -14,9 +14,10 @@ from typing import Any
 
 from .commands import CommsController
 from .config import CommsConfig, read_comms_config_from_ctx
+from .imap_idle import ImapIdleWatcher
 from .store import CommsStore
 
-__version__ = "0.1.4"
+__version__ = "0.2.0"
 
 
 def _start_periodic_poller(
@@ -75,6 +76,33 @@ def register(ctx: Any) -> None:
             return int(ctx.emit("finding", payload))
         return 0
 
+    controller_holder: list[CommsController] = []
+
+    def _on_realtime_new_mail() -> None:
+        if controller_holder:
+            controller_holder[0].run_idle_tick()
+
+    idle_watcher = ImapIdleWatcher(
+        get_mail_config=lambda: _get_config().mail,
+        on_new_mail=_on_realtime_new_mail,
+    )
+    active_idle_account: list[str] = [""]
+
+    def _sync_realtime() -> None:
+        cfg = _get_config()
+        if cfg.is_off or not cfg.mail.enabled or not cfg.mail.realtime_idle:
+            idle_watcher.stop()
+            active_idle_account[0] = ""
+            return
+        if not hasattr(ctx, "register_idle_task"):
+            return
+        want_acct = cfg.mail.account or ""
+        snap = idle_watcher.snapshot()
+        if snap.running and active_idle_account[0] != want_acct:
+            idle_watcher.stop()
+        active_idle_account[0] = want_acct
+        idle_watcher.start()
+
     controller = CommsController(
         store=store,
         get_config=_get_config,
@@ -82,17 +110,20 @@ def register(ctx: Any) -> None:
         profile_name_provider=_profile_name,
         emit_finding=_emit_finding,
         has_proactive_core=_has_proactive_core,
+        sync_realtime=_sync_realtime,
+        idle_snapshot_provider=idle_watcher.snapshot,
     )
+    controller_holder.append(controller)
 
     ctx.register_command(
         "comms",
         controller.handle_slash,
-        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, mail, calendar, doctor)",
-        args_hint="[status|mode|scan|inbox|mail|calendar|doctor]",
+        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, mail, realtime, calendar, doctor)",
+        args_hint="[status|mode|scan|inbox|mail|realtime|calendar|doctor]",
     )
     ctx.register_cli_command(
         "comms",
-        help="Manage hermes-proactive-comms (status, mode, scan, inbox, doctor, teardown)",
+        help="Manage hermes-proactive-comms (status, mode, scan, inbox, realtime, doctor, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )
@@ -116,9 +147,11 @@ def register(ctx: Any) -> None:
             first_run="defer",
         )
         _start_periodic_poller(controller, _get_config, stop_event)
+        _sync_realtime()
 
     def _cleanup() -> None:
         stop_event.set()
+        idle_watcher.stop()
         store.close()
 
     ctx.on_unload(_cleanup)

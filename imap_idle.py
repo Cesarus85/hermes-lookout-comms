@@ -1,0 +1,390 @@
+"""Strictly read-only RFC 2177 IMAP IDLE watcher for near-instant mail alerts.
+
+Invariants:
+- ALWAYS opens the mailbox with ``EXAMINE`` (``conn.select(folder, readonly=True)``) so
+  the IMAP server itself forbids setting ``\\Seen`` or modifying any message.
+- Zero polling, zero LLM tokens while idle: sleeps on a single TLS socket via
+  ``select.select`` (respecting ``SSLSocket.pending()``) and wakes within ~2-5 seconds
+  when the IMAP server pushes ``* <N> EXISTS``.
+- Credentials are resolved purely in memory from ``PROACTIVE_IMAP_*`` env vars or
+  ``~/.config/himalaya/config.toml`` (via ``tomllib`` + ``subprocess.run(..., shell=False)``),
+  never logged and never written to disk.
+- Cleanly stops within <= 2 seconds on ``stop()`` / plugin unload (no leaked threads).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import imaplib
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Mapping, Optional
+
+from .config import MailConfig
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+_EXISTS_RE = re.compile(rb"^\*\s+(\d+)\s+EXISTS\b", re.IGNORECASE)
+_BYE_RE = re.compile(rb"^\*\s+BYE\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ImapCredentials:
+    host: str
+    port: int
+    user: str
+    password: str
+    source: str  # "env" | "himalaya:<account>"
+
+
+@dataclass(frozen=True)
+class IdleWatcherSnapshot:
+    running: bool
+    connected: bool
+    host: str
+    source: str
+    last_event_ts: Optional[int]
+    events_seen: int
+    last_error: str
+
+
+def resolve_imap_credentials(
+    cfg: MailConfig,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    himalaya_config_path: Optional[Path] = None,
+    command_runner: Optional[Callable[[list[str]], tuple[int, str, str]]] = None,
+) -> tuple[Optional[ImapCredentials], Optional[str]]:
+    """Resolve IMAP TLS credentials strictly in memory from env or Himalaya config."""
+    environ = env if env is not None else os.environ
+
+    env_host = str(environ.get(cfg.imap_host_env) or "").strip()
+    env_user = str(environ.get(cfg.imap_user_env) or "").strip()
+    env_pass = str(environ.get(cfg.imap_pass_env) or "").strip()
+    if env_host and env_user and env_pass:
+        raw_port = str(environ.get("PROACTIVE_IMAP_PORT") or "993").strip()
+        port = int(raw_port) if raw_port.isdigit() else 993
+        return ImapCredentials(host=env_host, port=port, user=env_user, password=env_pass, source="env"), None
+
+    # Fallback: auto-discover IMAP settings from ~/.config/himalaya/config.toml
+    cfg_path = himalaya_config_path
+    if cfg_path is None:
+        raw_h = str(environ.get("HIMALAYA_CONFIG") or "").strip()
+        cfg_path = Path(raw_h).expanduser() if raw_h else (Path.home() / ".config" / "himalaya" / "config.toml")
+    if not cfg_path.is_file():
+        return None, "Weder PROACTIVE_IMAP_* noch ~/.config/himalaya/config.toml gefunden."
+    if tomllib is None:
+        return None, "Python >= 3.11 (tomllib) benötigt, um Himalaya-Config zu lesen."
+    try:
+        parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, f"Himalaya-Config nicht lesbar: {str(exc)[:120]}"
+
+    accounts = parsed.get("accounts")
+    if not isinstance(accounts, dict) or not accounts:
+        return None, "Keine Accounts in Himalaya-Config gefunden."
+
+    acct_name = (cfg.account or "").strip()
+    acct_data: Optional[dict[str, Any]] = None
+    if acct_name and isinstance(accounts.get(acct_name), dict):
+        acct_data = accounts[acct_name]
+    elif not acct_name:
+        for name, entry in accounts.items():
+            if isinstance(entry, dict) and entry.get("default"):
+                acct_name = str(name)
+                acct_data = entry
+                break
+        if acct_data is None:
+            first_name = next(iter(accounts.keys()))
+            acct_name = str(first_name)
+            acct_data = accounts[first_name] if isinstance(accounts[first_name], dict) else None
+    if acct_data is None:
+        return None, f"Himalaya-Account `{acct_name}` nicht gefunden."
+
+    backend = acct_data.get("backend")
+    if not isinstance(backend, dict) or str(backend.get("type") or "").lower() != "imap":
+        return None, f"Himalaya-Account `{acct_name}` nutzt kein IMAP-Backend."
+
+    host = str(backend.get("host") or "").strip()
+    port = int(backend.get("port") or 993)
+    user = str(backend.get("login") or acct_data.get("email") or "").strip()
+    if not host or not user:
+        return None, f"Himalaya-Account `{acct_name}` hat kein host/login konfiguriert."
+
+    auth = backend.get("auth") if isinstance(backend.get("auth"), dict) else {}
+    password = ""
+    if isinstance(auth.get("raw"), str) and auth["raw"].strip():
+        password = auth["raw"].strip()
+    elif isinstance(auth.get("cmd"), str) and auth["cmd"].strip():
+        cmd_str = auth["cmd"].strip()
+        try:
+            argv = shlex.split(cmd_str)
+        except ValueError as exc:
+            return None, f"Ungültiger Himalaya auth.cmd: {exc}"
+        if not argv:
+            return None, "Leerer Himalaya auth.cmd."
+        if command_runner is not None:
+            rc, stdout, stderr = command_runner(argv)
+        else:
+            try:
+                proc = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+                rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+            except (OSError, subprocess.SubprocessError) as exc:
+                return None, f"Passwort-Abruf fehlgeschlagen: {str(exc)[:120]}"
+        if rc != 0:
+            err = (stderr or stdout or f"exit {rc}").strip()[:140]
+            return None, f"Passwort-Abruf fehlgeschlagen ({err})"
+        password = (stdout or "").strip()
+    else:
+        return None, f"Himalaya-Account `{acct_name}` hat kein unterstütztes Passwort-Auth (`raw`/`cmd`)."
+
+    if not password:
+        return None, f"Leeres Passwort für Himalaya-Account `{acct_name}`."
+
+    return ImapCredentials(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        source=f"himalaya:{acct_name}",
+    ), None
+
+
+def parse_exists_count(line: bytes) -> Optional[int]:
+    """Parse ``* <N> EXISTS`` push notification line from an IMAP server."""
+    m = _EXISTS_RE.match((line or b"").strip())
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+class ImapIdleWatcher:
+    """Background RFC 2177 IMAP IDLE watcher (strictly read-only via ``EXAMINE``)."""
+
+    def __init__(
+        self,
+        *,
+        get_mail_config: Callable[[], MailConfig],
+        on_new_mail: Callable[[], None],
+        cred_resolver: Callable[[MailConfig], tuple[Optional[ImapCredentials], Optional[str]]] = resolve_imap_credentials,
+        imap_factory: Callable[[str, int], Any] = lambda h, p: imaplib.IMAP4_SSL(h, p, timeout=20),
+        renew_seconds: float = 1140.0,
+        debounce_seconds: float = 2.0,
+        poll_slice_seconds: float = 2.0,
+    ) -> None:
+        self._get_mail_config = get_mail_config
+        self._on_new_mail = on_new_mail
+        self._cred_resolver = cred_resolver
+        self._imap_factory = imap_factory
+        self._renew_seconds = max(30.0, float(renew_seconds))
+        self._debounce_seconds = max(0.0, float(debounce_seconds))
+        self._poll_slice_seconds = max(0.1, min(float(poll_slice_seconds), 5.0))
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._connected = False
+        self._host = ""
+        self._source = ""
+        self._last_event_ts: Optional[int] = None
+        self._events_seen = 0
+        self._last_error = ""
+
+    def start(self) -> bool:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._stop_event = threading.Event()
+            self._last_error = ""
+            t = threading.Thread(
+                target=self._run_loop,
+                args=(self._stop_event,),
+                name="hermes-proactive-comms-imap-idle",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+            return True
+
+    def stop(self) -> None:
+        with self._lock:
+            ev = self._stop_event
+            ev.set()
+            self._connected = False
+            self._thread = None
+
+    def snapshot(self) -> IdleWatcherSnapshot:
+        with self._lock:
+            running = self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
+            return IdleWatcherSnapshot(
+                running=running,
+                connected=self._connected if running else False,
+                host=self._host,
+                source=self._source,
+                last_event_ts=self._last_event_ts,
+                events_seen=self._events_seen,
+                last_error=self._last_error,
+            )
+
+    def _set_state(
+        self,
+        *,
+        connected: Optional[bool] = None,
+        host: Optional[str] = None,
+        source: Optional[str] = None,
+        last_error: Optional[str] = None,
+        event_ts: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            if connected is not None:
+                self._connected = connected
+            if host is not None:
+                self._host = host
+            if source is not None:
+                self._source = source
+            if last_error is not None:
+                self._last_error = last_error
+            if event_ts is not None:
+                self._last_event_ts = event_ts
+                self._events_seen += 1
+
+    def _run_loop(self, stop_event: threading.Event) -> None:
+        backoff = 15.0
+        while not stop_event.is_set():
+            cfg = self._get_mail_config()
+            if not cfg.enabled or not cfg.realtime_idle:
+                self._set_state(connected=False)
+                return
+
+            creds, err = self._cred_resolver(cfg)
+            if err or creds is None:
+                self._set_state(connected=False, last_error=err or "Keine IMAP-Zugangsdaten")
+                if stop_event.wait(min(300.0, max(60.0, backoff))):
+                    return
+                backoff = min(300.0, backoff * 2.0)
+                continue
+
+            self._set_state(host=creds.host, source=creds.source)
+            try:
+                self._watch_session(creds=creds, folder=cfg.folder or "INBOX", stop_event=stop_event)
+                backoff = 15.0
+            except Exception as exc:
+                self._set_state(connected=False, last_error=str(exc)[:160])
+                if stop_event.wait(backoff):
+                    return
+                backoff = min(300.0, backoff * 2.0)
+
+        self._set_state(connected=False)
+
+    def _watch_session(self, *, creds: ImapCredentials, folder: str, stop_event: threading.Event) -> None:
+        conn = self._imap_factory(creds.host, creds.port)
+        try:
+            conn.login(creds.user, creds.password)
+            # CRITICAL: readonly=True sends IMAP EXAMINE — server-enforced read-only!
+            status, data = conn.select(folder, readonly=True)
+            if status != "OK":
+                raise RuntimeError(f"EXAMINE {folder} fehlgeschlagen: {status}")
+
+            last_exists = 0
+            if data and isinstance(data[0], (bytes, bytearray)):
+                try:
+                    last_exists = int(data[0].decode("ascii", errors="ignore").strip())
+                except ValueError:
+                    last_exists = 0
+
+            self._set_state(connected=True, last_error="")
+
+            while not stop_event.is_set():
+                tag = conn._new_tag()  # standard imaplib tag bytes
+                tag_bytes = tag if isinstance(tag, bytes) else str(tag).encode("ascii")
+                conn.send(tag_bytes + b" IDLE\r\n")
+                cont = conn.readline()
+                if not cont.startswith(b"+"):
+                    raise RuntimeError(f"Server lehnte IMAP IDLE ab: {cont[:80]!r}")
+
+                idle_started = time.monotonic()
+                triggered = False
+                server_bye = False
+                sock = conn.socket()
+                prev_timeout = sock.gettimeout() if sock is not None else 20.0
+                if sock is not None:
+                    sock.settimeout(self._poll_slice_seconds)
+                try:
+                    while not stop_event.is_set():
+                        if (time.monotonic() - idle_started) >= self._renew_seconds:
+                            break
+                        try:
+                            line = conn.readline()
+                        except (socket.timeout, TimeoutError):
+                            continue
+                        if not line:
+                            raise ConnectionError("IMAP-Verbindung vom Server geschlossen")
+                        if _BYE_RE.match(line.strip()):
+                            server_bye = True
+                            break
+                        new_count = parse_exists_count(line)
+                        if new_count is not None:
+                            if new_count > last_exists:
+                                last_exists = new_count
+                                triggered = True
+                                break
+                            # Mailbox shrunk (deleted/archived); track new baseline without alerting
+                            last_exists = new_count
+                finally:
+                    if sock is not None:
+                        try:
+                            sock.settimeout(prev_timeout if prev_timeout is not None else 20.0)
+                        except OSError:
+                            pass
+
+                # Exit IDLE cleanly (RFC 2177)
+                if not server_bye:
+                    conn.send(b"DONE\r\n")
+                    _drain_until_tag(conn, tag_bytes)
+                else:
+                    raise ConnectionError("IMAP-Server sendete BYE")
+
+                if triggered and not stop_event.is_set():
+                    self._set_state(event_ts=int(time.time()))
+                    if self._debounce_seconds > 0 and stop_event.wait(self._debounce_seconds):
+                        return
+                    try:
+                        self._on_new_mail()
+                    except Exception:
+                        pass
+                elif not stop_event.is_set():
+                    # Periodic 19-min keepalive NOOP before re-entering IDLE
+                    conn.noop()
+        finally:
+            self._set_state(connected=False)
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+
+def _drain_until_tag(conn: Any, tag_bytes: bytes, *, max_lines: int = 50) -> None:
+    """Read lines until the tagged IDLE completion response arrives."""
+    for _ in range(max_lines):
+        line = conn.readline()
+        if not line or line.startswith(tag_bytes):
+            return

@@ -11,7 +11,8 @@ Streng **read-only** E-Mail- & Kalender-Companion-Plugin für **Hermes Agent** u
 
 ## Unterstützte Backends (plattformunabhängig auf macOS & Linux)
 
-* **E-Mail (`mail.backend: auto | himalaya | gog | imap`):**
+* **E-Mail (`mail.backend: auto | himalaya | gog | imap` + optional Echtzeit `IMAP IDLE`):**
+  * **Echtzeit-Modus (`/comms realtime on`, RFC 2177 `IMAP IDLE`):** Hält eine einzelne, schlafende TLS-Verbindung per **`EXAMINE INBOX`** (serverseitig garantiert read-only!) offen — **0 Polling, 0 LLM-Tokens**, reagiert innerhalb von ~2–5 Sekunden bei neuer Mail (klappt mit Gmail, GMX, iCloud, Fastmail, Posteo, Strato usw. über `PROACTIVE_IMAP_*` oder bestehende `himalaya`-Accounts).
   * `imap` *(empfohlen auf fremden/headless Servern — null Zusatz-Tools nötig)*: reine Python-Standardbibliothek `imaplib.IMAP4_SSL` + `BODY.PEEK`. Zugangsdaten ausschließlich über `<HERMES_HOME>/.env`:
     ```dotenv
     PROACTIVE_IMAP_HOST=imap.example.com
@@ -54,8 +55,9 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-p
 ## Steuerung & Rückbau
 
 ```text
-/comms status              # Status, Backends & Scan-Intervall (Default 0.5h = 30 Min.)
-/comms interval 0.5        # Intervall anpassen (0.25h bis 168h)
+/comms status              # Status, Backends, IMAP IDLE & Fallback-Intervall (Default 0.5h)
+/comms realtime on|off     # Echtzeit-Mail via IMAP IDLE (EXAMINE INBOX, read-only)
+/comms interval 0.5        # Fallback-Intervall anpassen (0.25h bis 168h)
 /comms mail <on|off|account <name>>
 /comms calendar <on|off>
 /comms inbox [clear]

@@ -20,7 +20,13 @@ from hermes_proactive_comms_pkg.calendar_reader import (
     resolve_google_token_path,
 )
 from hermes_proactive_comms_pkg.commands import CommsController
-from hermes_proactive_comms_pkg.config import CalendarConfig, load_comms_config
+from hermes_proactive_comms_pkg.config import CalendarConfig, MailConfig, load_comms_config
+from hermes_proactive_comms_pkg.imap_idle import (
+    ImapCredentials,
+    ImapIdleWatcher,
+    parse_exists_count,
+    resolve_imap_credentials,
+)
 from hermes_proactive_comms_pkg.mail_reader import MailEnvelope, parse_himalaya_envelopes
 from hermes_proactive_comms_pkg.store import CommsStore
 
@@ -237,6 +243,117 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertEqual(seen_requests[1][2], "Bearer fresh-tok")
             # Zero-residue: google_token.json on disk is byte-identical!
             self.assertEqual(token_file.read_text(encoding="utf-8"), original_payload)
+
+    def test_v020_imap_idle_credentials_and_readonly_examine_push(self):
+        import socket
+        import threading
+
+        # 1. Credential resolution from Himalaya TOML (via auth.cmd mock)
+        with tempfile.TemporaryDirectory() as tmp:
+            hcfg = Path(tmp) / "config.toml"
+            hcfg.write_text(
+                '[accounts.gmail]\nemail = "user@gmail.com"\n'
+                '[accounts.gmail.backend]\ntype = "imap"\nhost = "imap.gmail.com"\nport = 993\n'
+                'login = "user@gmail.com"\n[accounts.gmail.backend.auth]\ntype = "password"\ncmd = "echo secret-pw"\n',
+                encoding="utf-8",
+            )
+            creds, err = resolve_imap_credentials(
+                MailConfig(account="gmail", realtime_idle=True),
+                env={},
+                himalaya_config_path=hcfg,
+                command_runner=lambda argv: (0, "mock-app-pw\n", ""),
+            )
+            self.assertIsNone(err)
+            assert creds is not None
+            self.assertEqual(creds.host, "imap.gmail.com")
+            self.assertEqual(creds.user, "user@gmail.com")
+            self.assertEqual(creds.password, "mock-app-pw")
+            self.assertEqual(creds.source, "himalaya:gmail")
+
+        # 2. Live RFC 2177 IDLE loop over real socketpair
+        self.assertEqual(parse_exists_count(b"* 42 EXISTS\r\n"), 42)
+        self.assertIsNone(parse_exists_count(b"* 42 EXPUNGE\r\n"))
+
+        client_sock, server_sock = socket.socketpair()
+        select_calls: list[tuple[str, bool]] = []
+        sent_cmds: list[bytes] = []
+        triggered = threading.Event()
+        trigger_count = [0]
+
+        class _FakeImap:
+            def __init__(self, _h: str, _p: int) -> None:
+                self._rfile = client_sock.makefile("rb")
+                self._tag_n = 0
+
+            def login(self, _u: str, _pw: str):
+                return ("OK", [b"logged in"])
+
+            def select(self, mailbox: str = "INBOX", readonly: bool = False):
+                select_calls.append((mailbox, readonly))
+                return ("OK", [b"10"])
+
+            def _new_tag(self) -> bytes:
+                self._tag_n += 1
+                return f"A{self._tag_n:03d}".encode("ascii")
+
+            def socket(self):
+                return client_sock
+
+            def send(self, data: bytes) -> None:
+                sent_cmds.append(data)
+                if b"IDLE" in data:
+                    # Server acknowledges IDLE, sends shrink (ignored), then new mail (* 11 EXISTS)
+                    server_sock.sendall(b"+ idling\r\n* 9 EXISTS\r\n* 11 EXISTS\r\n")
+                elif b"DONE" in data:
+                    tag = sent_cmds[-2].split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" OK IDLE terminated\r\n")
+
+            def readline(self) -> bytes:
+                return self._rfile.readline()
+
+            def noop(self):
+                return ("OK", [b"NOOP"])
+
+            def logout(self):
+                try:
+                    self._rfile.close()
+                except Exception:
+                    pass
+                return ("BYE", [b"bye"])
+
+        def _on_mail() -> None:
+            trigger_count[0] += 1
+            triggered.set()
+
+        watcher = ImapIdleWatcher(
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, folder="INBOX"),
+            on_new_mail=_on_mail,
+            cred_resolver=lambda _c: (ImapCredentials("imap.gmail.com", 993, "u", "p", "env"), None),
+            imap_factory=_FakeImap,
+            debounce_seconds=0.0,
+            poll_slice_seconds=0.1,
+        )
+        try:
+            self.assertTrue(watcher.start())
+            self.assertTrue(triggered.wait(timeout=3.0), "IMAP IDLE did not wake on * 11 EXISTS")
+            watcher.stop()
+            # Give thread a moment to exit cleanly
+            if watcher._thread is not None:
+                watcher._thread.join(timeout=2.0)
+        finally:
+            try:
+                client_sock.close()
+            except Exception:
+                pass
+            try:
+                server_sock.close()
+            except Exception:
+                pass
+
+        self.assertEqual(select_calls[0], ("INBOX", True))  # MUST be EXAMINE readonly=True!
+        self.assertGreaterEqual(trigger_count[0], 1)
+        self.assertTrue(any(b"IDLE" in c for c in sent_cmds))
+        self.assertTrue(any(b"DONE" in c for c in sent_cmds))
 
 
 if __name__ == "__main__":
