@@ -14,7 +14,7 @@ Invariants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import imaplib
 import os
 from pathlib import Path
@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-from .config import MailConfig
+from .config import CommsConfig, MailConfig
 
 try:
     import tomllib  # Python 3.11+
@@ -388,3 +388,81 @@ def _drain_until_tag(conn: Any, tag_bytes: bytes, *, max_lines: int = 50) -> Non
         line = conn.readline()
         if not line or line.startswith(tag_bytes):
             return
+
+
+class MultiImapIdleManager:
+    """Manages one read-only :class:`ImapIdleWatcher` per configured mail account."""
+
+    def __init__(
+        self,
+        *,
+        get_mail_config: Callable[[], MailConfig],
+        on_new_mail: Callable[[], None],
+        cred_resolver: Callable[[MailConfig], tuple[Optional[ImapCredentials], Optional[str]]] = resolve_imap_credentials,
+        imap_factory: Callable[[str, int], Any] = lambda h, p: imaplib.IMAP4_SSL(h, p, timeout=20),
+    ) -> None:
+        self._get_mail_config = get_mail_config
+        self._on_new_mail = on_new_mail
+        self._cred_resolver = cred_resolver
+        self._imap_factory = imap_factory
+        self._lock = threading.RLock()
+        self._watchers: dict[str, ImapIdleWatcher] = {}
+
+    def sync(self, cfg: CommsConfig, *, runtime_allowed: bool) -> None:
+        with self._lock:
+            if not runtime_allowed or cfg.is_off or not cfg.mail.enabled or not cfg.mail.realtime_idle:
+                self.stop()
+                return
+            want = list(cfg.mail.effective_accounts())
+            want_set = set(want)
+            for acct in list(self._watchers.keys()):
+                if acct not in want_set:
+                    self._watchers.pop(acct).stop()
+            for acct in want:
+                watcher = self._watchers.get(acct)
+                if watcher is None:
+                    def _acct_cfg_factory(name: str = acct) -> MailConfig:
+                        return replace(self._get_mail_config(), account=name, accounts=())
+
+                    watcher = ImapIdleWatcher(
+                        get_mail_config=_acct_cfg_factory,
+                        on_new_mail=self._on_new_mail,
+                        cred_resolver=self._cred_resolver,
+                        imap_factory=self._imap_factory,
+                    )
+                    self._watchers[acct] = watcher
+                if not watcher.snapshot().running:
+                    watcher.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            for watcher in self._watchers.values():
+                watcher.stop()
+            self._watchers.clear()
+
+    def snapshots(self) -> dict[str, IdleWatcherSnapshot]:
+        with self._lock:
+            return {acct: w.snapshot() for acct, w in self._watchers.items()}
+
+    def snapshot(self) -> IdleWatcherSnapshot:
+        snaps = self.snapshots()
+        if not snaps:
+            return IdleWatcherSnapshot(False, False, "", "", None, 0, "")
+        if len(snaps) == 1:
+            return next(iter(snaps.values()))
+        vals = list(snaps.values())
+        running = any(s.running for s in vals)
+        connected = any(s.connected for s in vals)
+        hosts = ", ".join(s.host for s in vals if s.host)
+        sources = ", ".join(s.source for s in vals if s.source)
+        event_ts_list = [s.last_event_ts for s in vals if s.last_event_ts is not None]
+        errors = "; ".join(f"{k or 'default'}: {s.last_error}" for k, s in snaps.items() if s.last_error)
+        return IdleWatcherSnapshot(
+            running=running,
+            connected=connected,
+            host=hosts,
+            source=sources,
+            last_event_ts=max(event_ts_list) if event_ts_list else None,
+            events_seen=sum(s.events_seen for s in vals),
+            last_error=errors,
+        )

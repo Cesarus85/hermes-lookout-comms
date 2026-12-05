@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -14,6 +14,7 @@ pkg = load_plugin_package()
 from hermes_proactive_comms_pkg.analyzer import analyze_comms
 from hermes_proactive_comms_pkg.calendar_reader import (
     CalendarEvent,
+    list_google_calendars,
     parse_gog_events,
     parse_ics_text,
     read_calendar_google_oauth,
@@ -24,6 +25,7 @@ from hermes_proactive_comms_pkg.config import CalendarConfig, MailConfig, load_c
 from hermes_proactive_comms_pkg.imap_idle import (
     ImapCredentials,
     ImapIdleWatcher,
+    MultiImapIdleManager,
     parse_exists_count,
     resolve_imap_credentials,
 )
@@ -354,6 +356,299 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         self.assertGreaterEqual(trigger_count[0], 1)
         self.assertTrue(any(b"IDLE" in c for c in sent_cmds))
         self.assertTrue(any(b"DONE" in c for c in sent_cmds))
+
+    def test_v030_vip_and_ignore_senders_rules_and_slash_commands(self):
+        events = parse_ics_text(SAMPLE_ICS, now_dt=self.now, lookahead_hours=48)
+        mails = [
+            # Plain subject from VIP sender -> MUST pass even without keywords!
+            MailEnvelope("v1", "Schule <sekretariat@schule-forchheim.de>", "Kurze Info zu morgen", self.now, True, "himalaya", "gmail"),
+            # Urgent/reschedule mail from ignored sender -> MUST be dropped everywhere!
+            MailEnvelope("i1", "Werbe-Praxis <spam@ignore-me.de>", "Zahnarzt Termin verschoben auf 16:00", self.now, True, "himalaya", "gmail"),
+            MailEnvelope("i2", "Nerviger Shop <offers@ignore-me.de>", "Dringend Rechnung prüfen", self.now, True, "himalaya", "gmail"),
+        ]
+        findings = analyze_comms(
+            mails=mails,
+            events=events,
+            vip_senders=("@schule-forchheim.de",),
+            ignore_senders=("@ignore-me.de",),
+            now_dt=self.now,
+        )
+        titles = [f.title for f in findings]
+        self.assertTrue(any(t.startswith("VIP-Mail: Kurze Info zu morgen") for t in titles), titles)
+        self.assertFalse(any("ignore-me" in f.reason.lower() or "Werbe-Praxis" in f.reason for f in findings))
+        self.assertFalse(any(f.source == "mail_calendar" for f in findings))
+
+        # Test slash commands /comms vip and /comms ignore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommsStore(data_dir=Path(tmp) / "comms")
+            cfg_state: dict = {"mode": "active", "mail": {}}
+
+            def _set_nested(key: str, val):
+                parts = key.split(".")
+                cur = cfg_state
+                for p in parts[:-1]:
+                    cur = cur.setdefault(p, {})
+                cur[parts[-1]] = val
+
+            ctrl = CommsController(
+                store=store,
+                get_config=lambda: load_comms_config(cfg_state),
+                set_config=_set_nested,
+                profile_name_provider=lambda: "ares",
+            )
+            self.assertIn("hinzugefügt", ctrl.handle_slash("vip add @schule.de"))
+            self.assertIn("@schule.de", ctrl.handle_slash("vip list"))
+            self.assertEqual(load_comms_config(cfg_state).mail.vip_senders, ("@schule.de",))
+            self.assertIn("entfernt", ctrl.handle_slash("vip remove @schule.de"))
+            self.assertEqual(load_comms_config(cfg_state).mail.vip_senders, ())
+
+            self.assertIn("hinzugefügt", ctrl.handle_slash("ignore add spam@shop.de"))
+            self.assertIn("spam@shop.de", ctrl.handle_slash("ignore list"))
+            self.assertIn("geleert", ctrl.handle_slash("ignore clear"))
+            self.assertEqual(load_comms_config(cfg_state).mail.ignore_senders, ())
+            store.close()
+
+    def test_v030_smart_calendar_invite_crosscheck_and_wider_title(self):
+        raw_cal = json.dumps({
+            "items": [
+                {
+                    "id": "ev-picnic",
+                    "summary": "Picnic",
+                    "start": {"dateTime": "2026-12-04T10:00:00Z"},
+                    "end": {"dateTime": "2026-12-04T11:00:00Z"},
+                    "attendees": [{"email": "me@example.com", "self": True, "responseStatus": "accepted"}],
+                },
+                {
+                    "id": "ev-schuetzen",
+                    "summary": "Training Schützen Extra",
+                    "start": {"dateTime": "2026-12-04T16:00:00Z"},
+                    "end": {"dateTime": "2026-12-04T18:00:00Z"},
+                    "attendees": [{"email": "me@example.com", "self": True, "responseStatus": "needsAction"}],
+                },
+            ]
+        })
+        events = parse_gog_events(raw_cal, now_dt=self.now, lookahead_hours=72, source_backend="google_oauth")
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0].response_status, "accepted")
+        self.assertEqual(events[1].response_status, "needsaction")
+
+        mails = [
+            # Already accepted in Google Calendar -> MUST be skipped (zero duplicate noise)!
+            MailEnvelope("inv1", "Verein <info@verein.de>", "Einladung: Picnic - Fr 4. Dez. 2026 10:00 - 11:00", self.now, True, "himalaya", "gmail"),
+            # Present in calendar but needsAction -> kept with smarter suggested_action + full 95-char subject!
+            MailEnvelope("inv2", "Verein <info@verein.de>", "Einladung: Training Schützen Extra - Fr 4. Dez. 2026 16:00 - 18:00 (Halle Nord)", self.now, True, "himalaya", "gmail"),
+            # Different date (7. Jan. 2027) -> NOT matched against Dec 4 event, keeps "Zuerst im Kalender"!
+            MailEnvelope("inv3", "Verein <info@verein.de>", "Einladung: Training Schützen Extra - Do 7. Jan. 2027 16:00 - 18:00", self.now, True, "himalaya", "gmail"),
+        ]
+        findings = analyze_comms(mails=mails, events=events, now_dt=self.now)
+        mail_findings = [f for f in findings if f.source == "mail"]
+        self.assertEqual(len(mail_findings), 2, [f.title for f in mail_findings])
+        self.assertFalse(any("Picnic" in f.title for f in mail_findings))
+
+        dec4 = next(f for f in mail_findings if "4. Dez." in f.title)
+        self.assertIn("Steht bereits im Kalender", dec4.suggested_action)
+        self.assertIn("(Halle Nord)", dec4.title)  # Wider [:95] slice preserves full context!
+
+        jan7 = next(f for f in mail_findings if "7. Jan." in f.title)
+        self.assertIn("Zuerst im Kalender", jan7.suggested_action)
+
+    def test_v030_auto_resolve_read_mails_and_past_events_failsafe_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommsStore(data_dir=Path(tmp) / "comms")
+            cfg_state = {"mode": "active", "mail": {"account": "gmail"}}
+            emitted_findings: list[dict] = []
+            emitted_resolves: list[dict] = []
+            clock = [self.now]
+
+            mail_fixture = [[
+                MailEnvelope("42", "Arzt <praxis@arzt.de>", "Termin Zahnarzt Kontrolle", self.now, True, "himalaya", "gmail"),
+            ], None]
+            ev_end = self.now + timedelta(hours=3)
+            ev_fixture = [[
+                CalendarEvent("ev-flight", "Flug LH400", self.now + timedelta(hours=2), ev_end, False, "FRA", "google_oauth"),
+            ]]
+
+            ctrl = CommsController(
+                store=store,
+                get_config=lambda: load_comms_config(cfg_state),
+                set_config=lambda _k, _v: None,
+                profile_name_provider=lambda: "ares",
+                emit_finding=lambda p: (emitted_findings.append(p) or 1),
+                emit_resolve=lambda p: (emitted_resolves.append(p) or 1),
+                has_proactive_core=lambda: True,
+                mail_reader=lambda _c, **_kw: (list(mail_fixture[0]), "himalaya", mail_fixture[1]),
+                calendar_reader=lambda _c, **_kw: (list(ev_fixture[0]), "google_oauth", None),
+                now_provider=lambda: clock[0],
+            )
+
+            # Scan 1: emits mail + calendar finding
+            res1 = ctrl.run_scan(force=True)
+            self.assertEqual(res1.emitted_count, 2)
+            self.assertEqual(res1.resolved_count, 0)
+            self.assertEqual(len(emitted_resolves), 0)
+
+            # Scan 2: transient mail error returns 0 mails -> MUST NOT falsely auto-resolve!
+            mail_fixture[0] = []
+            mail_fixture[1] = "IMAP timeout"
+            res2 = ctrl.run_scan(force=True)
+            self.assertEqual(res2.resolved_count, 0)
+            self.assertEqual(len(emitted_resolves), 0)
+
+            # Scan 3: mail read (clean scan with 0 unread) + clock passed flight end -> auto-resolves BOTH!
+            mail_fixture[1] = None
+            ev_fixture[0] = []
+            clock[0] = ev_end + timedelta(minutes=10)
+            res3 = ctrl.run_scan(force=True)
+            self.assertEqual(res3.resolved_count, 2)
+            self.assertEqual(len(emitted_resolves), 1)
+            self.assertEqual(len(emitted_resolves[0]["fingerprints"]), 2)
+            self.assertIn("erledigt", ctrl.format_inbox())
+
+            # Scan 4: already resolved -> does not emit duplicate resolve
+            res4 = ctrl.run_scan(force=True)
+            self.assertEqual(res4.resolved_count, 0)
+            self.assertEqual(len(emitted_resolves), 1)
+            store.close()
+
+    def test_v030_multi_account_tagging_and_google_calendar_discover(self):
+        # 1. Multi-account tagging & distinct fingerprints even with colliding msg_ids
+        mails = [
+            MailEnvelope("42", "Chef <chef@firma.de>", "Dringend: Freigabe", self.now, True, "himalaya", "gmail"),
+            MailEnvelope("42", "Mitglied <k@verein.de>", "Dringend: Freigabe", self.now, True, "himalaya", "sportaktiv"),
+        ]
+        findings = analyze_comms(mails=mails, events=[], multi_account=True, now_dt=self.now)
+        self.assertEqual(len(findings), 2)
+        self.assertNotEqual(findings[0].fingerprint, findings[1].fingerprint)
+        self.assertTrue(findings[0].title.startswith("[gmail] Wichtige Mail:"))
+        self.assertTrue(findings[1].title.startswith("[sportaktiv] Wichtige Mail:"))
+
+        # 2. /comms mail accounts & /comms calendar discover/add/remove + read-only GET check
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp)
+            token_file = hermes_home / "google_token.json"
+            token_payload = json.dumps({
+                "token": "valid-tok",
+                "expiry": "2026-12-10T00:00:00Z",
+                "scopes": ["https://www.googleapis.com/auth/calendar"],
+            })
+            token_file.write_text(token_payload, encoding="utf-8")
+
+            seen_methods: list[tuple[str, str]] = []
+
+            class _FakeResp:
+                def __init__(self, body: str) -> None:
+                    self._body = body.encode("utf-8")
+                def read(self, _n: int = -1) -> bytes:
+                    return self._body
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+
+            def _fake_opener(req, timeout=15):
+                seen_methods.append((req.get_method(), req.full_url))
+                return _FakeResp(json.dumps({
+                    "items": [
+                        {"id": "stefan@gmail.com", "summary": "Stefan", "primary": True, "accessRole": "owner"},
+                        {"id": "family123@group.calendar.google.com", "summary": "Familie Maier", "accessRole": "writer"},
+                    ]
+                }))
+
+            cals, err = list_google_calendars(
+                CalendarConfig(backend="google_oauth"),
+                now_dt=self.now,
+                env={"HERMES_HOME": str(hermes_home)},
+                opener=_fake_opener,
+            )
+            self.assertIsNone(err)
+            self.assertEqual(len(cals), 2)
+            self.assertEqual(cals[0]["primary"], "true")
+            self.assertEqual(cals[1]["summary"], "Familie Maier")
+            self.assertEqual(seen_methods[0][0], "GET")
+            self.assertIn("/users/me/calendarList", seen_methods[0][1])
+            self.assertEqual(token_file.read_text(encoding="utf-8"), token_payload)
+
+            store = CommsStore(data_dir=hermes_home / "comms")
+            cfg_state: dict = {"mode": "active", "mail": {"account": "gmail"}, "calendar": {"calendar_ids": ["primary"]}}
+
+            def _set_nested(key: str, val):
+                parts = key.split(".")
+                cur = cfg_state
+                for p in parts[:-1]:
+                    cur = cur.setdefault(p, {})
+                cur[parts[-1]] = val
+
+            ctrl = CommsController(
+                store=store,
+                get_config=lambda: load_comms_config(cfg_state),
+                set_config=_set_nested,
+                profile_name_provider=lambda: "ares",
+                calendar_lister=lambda cfg, **kw: list_google_calendars(cfg, env={"HERMES_HOME": str(hermes_home)}, opener=_fake_opener, **kw),
+                now_provider=lambda: self.now,
+            )
+            # Adding a second account carries over existing "gmail"!
+            out_add = ctrl.handle_slash("mail accounts add sportaktiv")
+            self.assertIn("gmail, sportaktiv", out_add)
+            self.assertEqual(load_comms_config(cfg_state).mail.effective_accounts(), ("gmail", "sportaktiv"))
+            out_rem = ctrl.handle_slash("mail accounts remove sportaktiv")
+            self.assertIn("entfernt", out_rem)
+            self.assertEqual(load_comms_config(cfg_state).mail.effective_accounts(), ("gmail",))
+
+            # Calendar discover + add + remove
+            out_disc = ctrl.handle_slash("calendar discover")
+            self.assertIn("Familie Maier", out_disc)
+            self.assertIn("family123@group.calendar.google.com", out_disc)
+            self.assertIn("hinzugefügt", ctrl.handle_slash("calendar add family123@group.calendar.google.com"))
+            self.assertEqual(
+                load_comms_config(cfg_state).calendar.calendar_ids,
+                ("primary", "family123@group.calendar.google.com"),
+            )
+            self.assertIn("entfernt", ctrl.handle_slash("calendar remove family123@group.calendar.google.com"))
+            self.assertEqual(load_comms_config(cfg_state).calendar.calendar_ids, ("primary",))
+            store.close()
+
+        # 3. MultiImapIdleManager cleanly manages per-account watchers & stops all
+        mgr = MultiImapIdleManager(
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, accounts=("gmail", "sportaktiv")),
+            on_new_mail=lambda: None,
+            cred_resolver=lambda _c: (None, "no creds in unit test"),
+        )
+        try:
+            mgr.sync(load_comms_config({"mode": "active", "mail": {"realtime_idle": True, "accounts": ["gmail", "sportaktiv"]}}), runtime_allowed=True)
+            snaps = mgr.snapshots()
+            self.assertEqual(set(snaps.keys()), {"gmail", "sportaktiv"})
+        finally:
+            mgr.stop()
+            self.assertEqual(mgr.snapshots(), {})
+
+    def test_v030_read_unread_mail_multi_account_aggregation_and_partial_error(self):
+        from unittest import mock
+        from hermes_proactive_comms_pkg import mail_reader as mr
+
+        def _fake_single(cfg: MailConfig, *, now, environ):
+            if cfg.account == "gmail":
+                return [MailEnvelope("1", "a@b.de", "Rechnung", now, True, "himalaya", "gmail")], "himalaya", None
+            if cfg.account == "sportaktiv":
+                return [MailEnvelope("2", "c@d.de", "Termin", now, True, "himalaya", "sportaktiv")], "himalaya", None
+            return [], "himalaya", "auth error"
+
+        with mock.patch.object(mr, "_read_single_account_mail", side_effect=_fake_single):
+            items, backend, err = mr.read_unread_mail(
+                MailConfig(accounts=("gmail", "sportaktiv")), now_dt=self.now, env={}
+            )
+            self.assertIsNone(err)
+            self.assertEqual(backend, "himalaya")
+            self.assertEqual([m.account_label for m in items], ["gmail", "sportaktiv"])
+
+            # Partial error preserves successful account items while reporting error (so auto-resolve stays fail-safe)
+            items2, _b2, err2 = mr.read_unread_mail(
+                MailConfig(accounts=("gmail", "broken")), now_dt=self.now, env={}
+            )
+            self.assertEqual(len(items2), 1)
+            self.assertEqual(items2[0].account_label, "gmail")
+            self.assertIsNotNone(err2)
+            assert err2 is not None
+            self.assertIn("[broken]", err2)
 
 
 if __name__ == "__main__":

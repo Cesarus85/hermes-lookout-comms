@@ -20,15 +20,30 @@ VALID_CAL_BACKENDS = frozenset({"auto", "google_oauth", "ics", "gog"})
 class MailConfig:
     enabled: bool = True
     backend: str = "auto"           # auto | himalaya | gog | imap
-    account: str = ""               # himalaya account name or gog email
+    account: str = ""               # single himalaya account name or gog email
+    accounts: Tuple[str, ...] = ()  # optional multi-account list (overrides single account when non-empty)
     folder: str = "INBOX"
     lookback_hours: int = 48
     max_messages: int = 25
     realtime_idle: bool = False     # RFC 2177 IMAP IDLE (EXAMINE readonly=True)
+    vip_senders: Tuple[str, ...] = ()
     ignore_senders: Tuple[str, ...] = ()
     imap_host_env: str = "PROACTIVE_IMAP_HOST"
     imap_user_env: str = "PROACTIVE_IMAP_USER"
     imap_pass_env: str = "PROACTIVE_IMAP_PASSWORD"
+
+    def effective_accounts(self) -> Tuple[str, ...]:
+        """Return ordered unique account names; ``('',)`` means single default account."""
+        out: list[str] = []
+        for raw in self.accounts:
+            s = raw.strip()
+            if s and s not in out:
+                out.append(s)
+        if out:
+            return tuple(out)
+        if self.account.strip():
+            return (self.account.strip(),)
+        return ("",)
 
 
 @dataclass(frozen=True)
@@ -102,6 +117,21 @@ def _as_map(val: Any) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
 
 
+def _unique_strings(raw: Any, *, lower: bool = False) -> Tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        s = str(item or "").strip()
+        if lower:
+            s = s.lower()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return tuple(out)
+
+
 def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
     data = _as_map(raw)
     raw_mode = str(data.get("mode", "shadow") or "shadow").strip().lower()
@@ -110,15 +140,19 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
     m = _as_map(data.get("mail"))
     raw_mb = str(m.get("backend", "auto") or "auto").strip().lower()
     mail_backend = raw_mb if raw_mb in VALID_MAIL_BACKENDS else "auto"
-    ignore = tuple(str(s).strip().lower() for s in (m.get("ignore_senders") or ()) if str(s).strip())
+    accounts = _unique_strings(m.get("accounts"), lower=False)
+    vips = _unique_strings(m.get("vip_senders"), lower=True)
+    ignore = _unique_strings(m.get("ignore_senders"), lower=True)
     mail_cfg = MailConfig(
         enabled=_as_bool(m.get("enabled"), True),
         backend=mail_backend,
         account=str(m.get("account") or "").strip(),
+        accounts=accounts,
         folder=str(m.get("folder") or "INBOX").strip() or "INBOX",
         lookback_hours=_as_int(m.get("lookback_hours"), 48, minimum=1, maximum=336),
         max_messages=_as_int(m.get("max_messages"), 25, minimum=1, maximum=100),
         realtime_idle=_as_bool(m.get("realtime_idle"), False),
+        vip_senders=vips,
         ignore_senders=ignore,
         imap_host_env=str(m.get("imap_host_env") or "PROACTIVE_IMAP_HOST").strip(),
         imap_user_env=str(m.get("imap_user_env") or "PROACTIVE_IMAP_USER").strip(),

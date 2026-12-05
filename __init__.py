@@ -14,10 +14,10 @@ from typing import Any
 
 from .commands import CommsController
 from .config import CommsConfig, read_comms_config_from_ctx
-from .imap_idle import ImapIdleWatcher
+from .imap_idle import MultiImapIdleManager
 from .store import CommsStore
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def _start_periodic_poller(
@@ -76,32 +76,24 @@ def register(ctx: Any) -> None:
             return int(ctx.emit("finding", payload))
         return 0
 
+    def _emit_resolve(payload: dict[str, Any]) -> int:
+        if hasattr(ctx, "emit"):
+            return int(ctx.emit("resolve", payload))
+        return 0
+
     controller_holder: list[CommsController] = []
 
     def _on_realtime_new_mail() -> None:
         if controller_holder:
             controller_holder[0].run_idle_tick()
 
-    idle_watcher = ImapIdleWatcher(
+    idle_manager = MultiImapIdleManager(
         get_mail_config=lambda: _get_config().mail,
         on_new_mail=_on_realtime_new_mail,
     )
-    active_idle_account: list[str] = [""]
 
     def _sync_realtime() -> None:
-        cfg = _get_config()
-        if cfg.is_off or not cfg.mail.enabled or not cfg.mail.realtime_idle:
-            idle_watcher.stop()
-            active_idle_account[0] = ""
-            return
-        if not hasattr(ctx, "register_idle_task"):
-            return
-        want_acct = cfg.mail.account or ""
-        snap = idle_watcher.snapshot()
-        if snap.running and active_idle_account[0] != want_acct:
-            idle_watcher.stop()
-        active_idle_account[0] = want_acct
-        idle_watcher.start()
+        idle_manager.sync(_get_config(), runtime_allowed=hasattr(ctx, "register_idle_task"))
 
     controller = CommsController(
         store=store,
@@ -109,21 +101,23 @@ def register(ctx: Any) -> None:
         set_config=_set_config,
         profile_name_provider=_profile_name,
         emit_finding=_emit_finding,
+        emit_resolve=_emit_resolve,
         has_proactive_core=_has_proactive_core,
         sync_realtime=_sync_realtime,
-        idle_snapshot_provider=idle_watcher.snapshot,
+        idle_snapshot_provider=idle_manager.snapshot,
+        idle_snapshots_provider=idle_manager.snapshots,
     )
     controller_holder.append(controller)
 
     ctx.register_command(
         "comms",
         controller.handle_slash,
-        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, mail, realtime, calendar, doctor)",
-        args_hint="[status|mode|scan|inbox|mail|realtime|calendar|doctor]",
+        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, vip, ignore, mail, calendar, realtime, doctor)",
+        args_hint="[status|mode|scan|inbox|vip|ignore|mail|calendar|realtime|doctor]",
     )
     ctx.register_cli_command(
         "comms",
-        help="Manage hermes-proactive-comms (status, mode, scan, inbox, realtime, doctor, teardown)",
+        help="Manage hermes-proactive-comms (status, mode, scan, inbox, vip, ignore, mail, calendar, realtime, doctor, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )
@@ -151,7 +145,7 @@ def register(ctx: Any) -> None:
 
     def _cleanup() -> None:
         stop_event.set()
-        idle_watcher.stop()
+        idle_manager.stop()
         store.close()
 
     ctx.on_unload(_cleanup)

@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 PLUGIN_STORAGE_NAME = "hermes-proactive-comms"
 DB_FILENAME = "comms.db"
@@ -26,7 +26,10 @@ CREATE TABLE IF NOT EXISTS findings (
     reason TEXT NOT NULL,
     suggested_action TEXT NOT NULL,
     emitted INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    source_key TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER,
+    resolved_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_comms_findings_time
     ON findings (created_at);
@@ -104,6 +107,14 @@ class CommsStore:
                 conn.isolation_level = None
             conn.row_factory = sqlite3.Row
             conn.executescript(_SCHEMA_SQL)
+            # Forward-compatible additive migrations for existing v0.1/v0.2 databases
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
+            if "source_key" not in cols:
+                conn.execute("ALTER TABLE findings ADD COLUMN source_key TEXT NOT NULL DEFAULT ''")
+            if "expires_at" not in cols:
+                conn.execute("ALTER TABLE findings ADD COLUMN expires_at INTEGER")
+            if "resolved_at" not in cols:
+                conn.execute("ALTER TABLE findings ADD COLUMN resolved_at INTEGER")
             _chmod_safe(db_file, 0o600)
             self._conn = conn
             self._active_dir = target_dir
@@ -143,6 +154,8 @@ class CommsStore:
         reason: str,
         suggested_action: str,
         emitted: bool,
+        source_key: str = "",
+        expires_at: Optional[int] = None,
         now_ts: Optional[int] = None,
     ) -> Optional[int]:
         now = int(time.time() if now_ts is None else now_ts)
@@ -160,8 +173,8 @@ class CommsStore:
                 cur = conn.execute(
                     """
                     INSERT INTO findings
-                        (fingerprint, source, title, reason, suggested_action, emitted, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (fingerprint, source, title, reason, suggested_action, emitted, created_at, source_key, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fingerprint[:64],
@@ -171,10 +184,46 @@ class CommsStore:
                         suggested_action[:280],
                         1 if emitted else 0,
                         now,
+                        str(source_key or "")[:120],
+                        int(expires_at) if expires_at is not None else None,
                     ),
                 )
                 conn.execute("COMMIT")
                 return int(cur.lastrowid)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_unresolved_emitted_findings(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT * FROM findings
+                WHERE emitted = 1 AND resolved_at IS NULL
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_resolved(self, finding_ids: Sequence[int], *, now_ts: Optional[int] = None) -> int:
+        ids = sorted({int(fid) for fid in finding_ids})
+        if not ids:
+            return 0
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                placeholders = ",".join("?" for _ in ids)
+                cur = conn.execute(
+                    f"UPDATE findings SET resolved_at = ? WHERE resolved_at IS NULL AND id IN ({placeholders})",
+                    [now, *ids],
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

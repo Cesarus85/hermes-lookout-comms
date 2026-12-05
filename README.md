@@ -7,7 +7,7 @@ Streng **read-only** E-Mail- & Kalender-Companion-Plugin für **Hermes Agent** u
 * **Streng read-only:** Sendet niemals Mails, setzt **niemals** das `\Seen`-Flag (`himalaya envelope list`, `IMAP BODY.PEEK`, `gog --gmail-no-send`), erstellt/ändert/löscht niemals Kalender-Termine (`google_oauth` ruft ausschließlich HTTP `GET` auf und lässt `google_token.json` unverändert).
 * **Spurlos abschaltbar:** Verändert niemals `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, `google_token.json` oder fremde `config.yaml`-Sektionen. Isolierter Zustand ausschließlich in `<HERMES_HOME>/plugin-data/hermes-proactive-comms/comms.db`.
 * **Null externe Python-Abhängigkeiten:** Reine Python-Standardbibliothek, besteht `hermes plugins validate` mit `security scan — safe` und `no core override`.
-* **Startet sicher im `shadow`-Modus:** Sammelt Funde erst lokal (`/comms inbox`) und leitet erst nach `/comms mode active` über den offiziellen Hermes-Event-Bus (`hermes-proactive-comms:finding`) an `hermes-proactive` weiter (dort greifen automatisch `/proact declines`, Ruhezeiten, Tageslimit und Telegram-/App-Zustellung).
+* **Startet sicher im `shadow`-Modus:** Sammelt Funde erst lokal (`/comms inbox`) und leitet erst nach `/comms mode active` über den offiziellen Hermes-Event-Bus (`hermes-proactive-comms:finding` & `:resolve`) an `hermes-proactive` weiter (dort greifen automatisch `/proact declines`, Ruhezeiten, Snooze, Tageslimit und Telegram-/App-Zustellung).
 
 ## Unterstützte Backends (plattformunabhängig auf macOS & Linux)
 
@@ -19,22 +19,24 @@ Streng **read-only** E-Mail- & Kalender-Companion-Plugin für **Hermes Agent** u
     PROACTIVE_IMAP_USER=you@example.com
     PROACTIVE_IMAP_PASSWORD=app-password
     ```
-  * `himalaya` (`envelope list --output json --quiet`; Account umschaltbar via `/comms mail account <name>`)
+  * `himalaya` (`envelope list --output json --quiet`; Einzel-Account via `/comms mail account <name>` oder mehrere Konten parallel via `/comms mail accounts add <name>`, Funde werden dann mit `[account]` markiert)
   * `gog` (`gmail search --gmail-no-send --enable-commands=gmail.search`)
 * **Kalender (`calendar.backend: auto | google_oauth | ics | gog`):**
   * `ics` *(funktioniert überall ohne OAuth-App)*: reiner stdlib RFC-5545-Parser für lokale `.ics`-Dateien oder eine read-only HTTPS-ICS-URL in `<HERMES_HOME>/.env` (Google Calendar Privatadresse, iCloud, Nextcloud, Outlook):
     ```dotenv
     PROACTIVE_CALENDAR_ICS_URL="https://calendar.google.com/calendar/ical/..."
     ```
-  * `google_oauth`: erkennt automatisch `<HERMES_HOME>/google_token.json` (z. B. vom `google-workspace`-Skill), führt Token-Refresh ausschließlich im RAM durch und ruft streng nur HTTP `GET` auf Google Calendar API v3 auf.
+  * `google_oauth`: erkennt automatisch `<HERMES_HOME>/google_token.json` (z. B. vom `google-workspace`-Skill), führt Token-Refresh ausschließlich im RAM durch und ruft streng nur HTTP `GET` auf Google Calendar API v3 auf (inkl. Multi-Kalender & `/comms calendar discover` für geteilte Familienkalender).
   * `gog` (`calendar events --enable-commands=calendar.events`)
 
-## Was erkannt wird (0 LLM-Tokens, deterministisch, Default alle 30 Min.)
+## Was erkannt wird (`v0.3.0`, 0 LLM-Tokens, deterministisch, Default alle 30 Min.)
 
 1. **Mail ↔ Kalender Abgleich:** Ungelesene Mail erwähnt Verschiebung/Absage (`verschoben`, `abgesagt`, `rescheduled`, `cancelled`) zu einem bevorstehenden Kalender-Termin.
-2. **Termin-Überschneidungen & knapper Puffer:** Zwei Termine am selben Tag überschneiden sich oder haben weniger als `min_buffer_minutes` (Default 15 Min.) Puffer.
-3. **Wichtige Termine in den nächsten 24 h:** Reisen, Arzt, Deadlines oder Termine mit Ort → rechtzeitiger Vorbereitungs-Hinweis.
-4. **Wichtige ungelesene Mails (mit hartem Newsletter-/NoReply-Filter):** Rechnungen, Mahnungen, Fristen, Buchungen, Termine (mit Kalender-zuerst-Empfehlung), Rückrufe/Antwort-Bitten – Werbung und normale Newsletter bleiben stumm.
+2. **Smart-Kalender-Einladungs-Check:** Einladungs-Mails (*„Einladung: …“*, *„Aktualisierte Einladung: …“*) werden mit den geladenen Google-Kalender-Terminen abgeglichen — bereits zugesagte Termine (`accepted`) erzeugen **keine** doppelte Meldung; bereits eingetragene, aber noch offene Termine erhalten den Hinweis *„Steht bereits im Kalender — ggf. nur noch zusagen oder prüfen.“*
+3. **Termin-Überschneidungen & knapper Puffer:** Zwei Termine am selben Tag überschneiden sich oder haben weniger als `min_buffer_minutes` (Default 15 Min.) Puffer.
+4. **Wichtige Termine in den nächsten 24 h:** Reisen, Arzt, Deadlines oder Termine mit Ort → rechtzeitiger Vorbereitungs-Hinweis.
+5. **VIP- & Ignore-Absender + harte Newsletter-Filterung:** Per `/comms vip add <adresse/domain>` kommen ausgewählte Absender immer durch (auch ohne Betreff-Keywords); `/comms ignore add <adresse/domain>` blendet Störer dauerhaft aus.
+6. **Automatisches Aufräumen (Auto-Resolve):** Sobald eine gemeldete Mail gelesen wurde oder ein gemeldeter Kalendertermin vorbei ist, meldet `hermes-proactive-comms:resolve` dies an `hermes-proactive` (fail-safe: nur bei fehlerfreiem Scan) und schließt den offenen Inbox-Eintrag automatisch (`resolved`).
 
 ## Ein-Befehl-Installation (Komplett-Pack: Proaktivität + E-Mail + Kalender)
 
@@ -55,13 +57,15 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-p
 ## Steuerung & Rückbau
 
 ```text
-/comms status              # Status, Backends, IMAP IDLE & Fallback-Intervall (Default 0.5h)
-/comms realtime on|off     # Echtzeit-Mail via IMAP IDLE (EXAMINE INBOX, read-only)
-/comms interval 0.5        # Fallback-Intervall anpassen (0.25h bis 168h)
-/comms mail <on|off|account <name>>
-/comms calendar <on|off>
+/comms status                          # Status, Backends, Accounts, VIP/Ignore & IMAP IDLE
+/comms realtime on|off                 # Echtzeit-Mail via IMAP IDLE (EXAMINE INBOX, read-only)
+/comms vip add|remove|list|clear       # VIP-Absender (kommen immer durch)
+/comms ignore add|remove|list|clear    # Absender dauerhaft ausblenden
+/comms mail accounts add|remove|list   # Mehrere Mail-Konten parallel scannen
+/comms calendar discover|add|remove    # Weitere Kalender (z. B. Familienkalender) einbinden
+/comms interval 0.5                    # Fallback-Intervall anpassen (0.25h bis 168h)
 /comms inbox [clear]
-/comms off                 # Sofort stummschalten
+/comms off                             # Sofort stummschalten
 ```
 
 ```bash

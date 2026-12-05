@@ -34,6 +34,7 @@ class CalendarEvent:
     all_day: bool
     location: str
     source_backend: str
+    response_status: str = ""  # accepted | needsaction | tentative | declined | ""
 
 
 def resolve_google_token_path(
@@ -193,6 +194,65 @@ def read_calendar_google_oauth(
         return [], "; ".join(errors)
     events.sort(key=lambda ev: ev.start)
     return events, None
+
+
+def list_google_calendars(
+    cfg: CalendarConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[Mapping[str, str]] = None,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[list[dict[str, str]], Optional[str]]:
+    """List readable Google Calendars strictly via HTTP GET (never mutates ``google_token.json``)."""
+    token_path = resolve_google_token_path(cfg, env=env)
+    if token_path is None:
+        return [], "google_token.json mit Calendar-Scope nicht gefunden"
+    try:
+        token_data = json.loads(token_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"google_token.json nicht lesbar: {exc}"
+
+    now = now_dt or datetime.now().astimezone()
+    access_token, err = _ensure_google_access_token(token_data, now_dt=now, opener=opener)
+    if err or not access_token:
+        return [], err or "kein gültiges OAuth-Access-Token"
+
+    url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=50"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "User-Agent": "hermes-proactive-comms/0.3",
+        },
+    )
+    try:
+        with opener(req, timeout=15) as resp:
+            raw = resp.read(1024 * 1024).decode("utf-8", errors="replace")
+    except Exception as exc:
+        return [], f"Google CalendarList GET fehlgeschlagen: {str(exc)[:160]}"
+
+    data = loads_json_tolerant(raw, default={})
+    items = data.get("items") if isinstance(data, dict) else []
+    if not isinstance(items, list):
+        return [], None
+
+    out: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid:
+            continue
+        out.append({
+            "id": cid,
+            "summary": str(item.get("summaryOverride") or item.get("summary") or cid).strip(),
+            "access_role": str(item.get("accessRole") or "").strip(),
+            "primary": "true" if item.get("primary") else "false",
+        })
+    out.sort(key=lambda c: (0 if c["primary"] == "true" else 1, c["summary"].lower()))
+    return out, None
 
 
 def _ensure_google_access_token(
@@ -411,6 +471,7 @@ def parse_gog_events(
             end_dt = start_dt + (timedelta(days=1) if all_day else timedelta(hours=1))
         if end_dt < now or start_dt > horizon:
             continue
+        resp_status = _extract_self_response_status(row)
         events.append(CalendarEvent(
             event_id=str(row.get("id") or ""),
             title=str(row.get("summary") or row.get("title") or "(Ohne Titel)").strip(),
@@ -419,9 +480,24 @@ def parse_gog_events(
             all_day=all_day,
             location=str(row.get("location") or "").strip(),
             source_backend=source_backend,
+            response_status=resp_status,
         ))
     events.sort(key=lambda ev: ev.start)
     return events
+
+
+def _extract_self_response_status(row: Mapping[str, Any]) -> str:
+    """Return lowercased self responseStatus (accepted/needsaction/tentative/declined) if known."""
+    attendees = row.get("attendees")
+    if isinstance(attendees, list):
+        for att in attendees:
+            if isinstance(att, dict) and att.get("self"):
+                return str(att.get("responseStatus") or "").strip().lower()
+    organizer = row.get("organizer")
+    if isinstance(organizer, dict) and organizer.get("self"):
+        status = str(row.get("status") or "").strip().lower()
+        return "tentative" if status == "tentative" else "accepted"
+    return ""
 
 
 def _build_ics_event(fields: dict[str, str], *, default_tz: Any) -> Optional[CalendarEvent]:

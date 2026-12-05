@@ -10,7 +10,7 @@ Invariants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -34,6 +34,7 @@ class MailEnvelope:
     received_at: Optional[datetime]
     unread: bool
     source_backend: str
+    account_label: str = ""
 
 
 def find_binary(name: str) -> Optional[str]:
@@ -47,21 +48,12 @@ def find_binary(name: str) -> Optional[str]:
     return None
 
 
-def read_unread_mail(
+def _read_single_account_mail(
     cfg: MailConfig,
     *,
-    now_dt: Optional[datetime] = None,
-    env: Optional[dict[str, str]] = None,
+    now: datetime,
+    environ: dict[str, str],
 ) -> tuple[list[MailEnvelope], str, Optional[str]]:
-    """Fetch recent unread mail envelopes read-only.
-
-    Returns ``(envelopes, backend_used, optional_error)``.
-    """
-    if not cfg.enabled:
-        return [], "disabled", None
-    now = now_dt or datetime.now().astimezone()
-    environ = env if env is not None else os.environ
-
     order: list[str]
     if cfg.backend != "auto":
         order = [cfg.backend]
@@ -88,10 +80,51 @@ def read_unread_mail(
         else:
             continue
         if err is None:
-            return items, backend, None
+            label = cfg.account.strip() or "default"
+            tagged = [replace(m, account_label=label) for m in items]
+            return tagged, backend, None
         last_err = f"{backend}: {err}"
 
     return [], order[0], last_err
+
+
+def read_unread_mail(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[list[MailEnvelope], str, Optional[str]]:
+    """Fetch recent unread mail envelopes read-only across one or more accounts.
+
+    Returns ``(envelopes, backend_used, optional_error)``.
+    """
+    if not cfg.enabled:
+        return [], "disabled", None
+    now = now_dt or datetime.now().astimezone()
+    environ = env if env is not None else os.environ
+
+    accounts = cfg.effective_accounts()
+    if len(accounts) <= 1:
+        acct = accounts[0] if accounts else ""
+        single_cfg = replace(cfg, account=acct, accounts=())
+        return _read_single_account_mail(single_cfg, now=now, environ=environ)
+
+    all_items: list[MailEnvelope] = []
+    backends: list[str] = []
+    errors: list[str] = []
+    for acct in accounts:
+        single_cfg = replace(cfg, account=acct, accounts=())
+        items, backend, err = _read_single_account_mail(single_cfg, now=now, environ=environ)
+        if backend and backend not in backends:
+            backends.append(backend)
+        if err:
+            errors.append(f"[{acct or 'default'}] {err}")
+        else:
+            all_items.extend(items)
+
+    backend_str = "+".join(backends) if backends else "none"
+    err_str = "; ".join(errors) if errors else None
+    return all_items, backend_str, err_str
 
 
 def read_mail_himalaya(

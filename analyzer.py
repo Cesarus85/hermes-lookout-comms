@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
 import re
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 from .calendar_reader import CalendarEvent
 from .mail_reader import MailEnvelope
@@ -59,11 +59,49 @@ _APPOINTMENT_MAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INVITE_MAIL_RE = re.compile(
+    r"^(?:(?:re|aw|fwd|wg)\s*:\s*)*(?:aktualisierte\s+einladung|geänderte\s+einladung|"
+    r"einladung|updated\s+invitation|invitation)\s*:",
+    re.IGNORECASE,
+)
+
+_MONTH_NAME_MAP = {
+    "jan": 1, "januar": 1, "january": 1,
+    "feb": 2, "februar": 2, "february": 2,
+    "mär": 3, "maer": 3, "märz": 3, "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "mai": 5, "may": 5,
+    "jun": 6, "juni": 6, "june": 6,
+    "jul": 7, "juli": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "okt": 10, "oktober": 10, "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dez": 12, "dezember": 12, "dec": 12, "december": 12,
+}
+
+_DATE_DMY_NUM_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(?:\d{2,4})?\b")
+_DATE_DM_NAME_RE = re.compile(
+    r"\b(\d{1,2})\.\s*(jan(?:uar|uary)?|feb(?:ruar|ruary)?|mär(?:z)?|mar(?:ch)?|apr(?:il)?|"
+    r"mai|may|jun(?:i|e)?|jul(?:i|y)?|aug(?:ust)?|sep(?:t|tember)?|okt(?:ober)?|oct(?:ober)?|"
+    r"nov(?:ember)?|dez(?:ember)?|dec(?:ember)?)\.?\b",
+    re.IGNORECASE,
+)
+_DATE_ISO_RE = re.compile(r"\b\d{4}-(\d{2})-(\d{2})\b")
+
 _STOPWORDS = frozenset({
     "der", "die", "das", "und", "oder", "mit", "von", "für", "auf", "bei", "nach", "vor",
-    "zum", "zur", "termin", "meeting", "einladung", "verschoben", "abgesagt", "neuer",
-    "the", "and", "for", "with", "from", "your", "our", "meeting", "event", "rescheduled",
-    "cancelled", "canceled", "update", "re", "fwd", "aw", "wg",
+    "zum", "zur", "termin", "meeting", "einladung", "aktualisierte", "geänderte", "verschoben",
+    "abgesagt", "neuer", "bis", "uhr", "wöchentlich", "monatlich", "täglich", "extra",
+    "the", "and", "for", "with", "from", "your", "our", "event", "invitation", "updated",
+    "rescheduled", "cancelled", "canceled", "update", "weekly", "monthly", "daily",
+    "re", "fwd", "aw", "wg",
+    "jan", "januar", "january", "feb", "februar", "february", "mär", "märz", "mar", "march",
+    "apr", "april", "mai", "may", "jun", "juni", "june", "jul", "juli", "july", "aug", "august",
+    "sep", "sept", "september", "okt", "oktober", "oct", "october", "nov", "november",
+    "dez", "dezember", "dec", "december",
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun", "montag", "dienstag", "mittwoch",
+    "donnerstag", "freitag", "samstag", "sonntag",
 })
 
 _WORD_RE = re.compile(r"[a-zA-ZäöüÄÖÜß0-9]{3,}")
@@ -77,6 +115,8 @@ class CommsFinding:
     reason: str
     suggested_action: str
     match_text: str
+    source_key: str = ""      # e.g. "gmail:42" for mail auto-resolve
+    expires_at: Optional[int] = None  # Unix timestamp when calendar event ends
 
     def to_event_payload(self) -> dict[str, str]:
         return {
@@ -95,41 +135,54 @@ def analyze_comms(
     events: Sequence[CalendarEvent],
     min_buffer_minutes: int = 15,
     ignore_senders: Iterable[str] = (),
+    vip_senders: Iterable[str] = (),
+    multi_account: bool = False,
     now_dt: datetime | None = None,
 ) -> list[CommsFinding]:
     """Produce prioritized, deduplicated findings from read-only mails and events."""
     now = now_dt or datetime.now().astimezone()
-    extra_ignores = tuple(s.strip().lower() for s in ignore_senders if s.strip())
+    extra_ignores = tuple(s.strip().lower() for s in ignore_senders if str(s or "").strip())
+    extra_vips = tuple(s.strip().lower() for s in vip_senders if str(s or "").strip())
     findings: list[CommsFinding] = []
 
     # 1. Cross-source Mail <-> Calendar clash / reschedule detection (highest priority!)
-    matched_mail_ids: set[str] = set()
+    matched_mail_keys: set[str] = set()
     for mail in mails:
         if not mail.unread or not mail.subject:
+            continue
+        sender_low = mail.sender.lower()
+        if any(ign in sender_low for ign in extra_ignores):
             continue
         if not _RESCHEDULE_MAIL_RE.search(mail.subject):
             continue
         mail_tokens = _topic_tokens(f"{mail.subject} {mail.sender}")
         if not mail_tokens:
             continue
+        acct = mail.account_label.strip()
+        acct_tag = f"[{acct}] " if (multi_account and acct) else ""
+        mail_key = f"{acct}:{mail.msg_id or mail.subject}"
+        src_key = f"{acct or 'default'}:{mail.msg_id}" if mail.msg_id else ""
         for ev in events:
             ev_tokens = _topic_tokens(f"{ev.title} {ev.location}")
             shared = mail_tokens & ev_tokens
             if len(shared) >= 1 and any(len(t) >= 4 for t in shared):
                 when_str = ev.start.astimezone(now.tzinfo).strftime("%d.%m. %H:%M")
-                fp = _sha(f"mail_cal:{mail.msg_id or mail.subject}:{ev.event_id or ev.title}")
+                fp_prefix = f"mail_cal:{acct}:" if (multi_account and acct) else "mail_cal:"
+                fp = _sha(f"{fp_prefix}{mail.msg_id or mail.subject}:{ev.event_id or ev.title}")
                 findings.append(CommsFinding(
                     fingerprint=fp,
                     source="mail_calendar",
-                    title=f"Mail ↔ Kalender Abgleich: {ev.title[:50]}",
+                    title=f"{acct_tag}Mail ↔ Kalender Abgleich: {ev.title[:50]}",
                     reason=(
-                        f"Ungelesene Mail „{mail.subject[:80]}“ (von {_short_sender(mail.sender)}) "
+                        f"Ungelesene Mail „{mail.subject[:95]}“ (von {_short_sender(mail.sender)}) "
                         f"deutet auf Änderung/Absage zu deinem Termin „{ev.title}“ ({when_str}) hin."
                     ),
                     suggested_action="Prüfe die Mail und aktualisiere ggf. deinen Kalender-Termin.",
                     match_text=f"mail calendar clash {ev.title} {mail.subject}",
+                    source_key=src_key,
+                    expires_at=int(ev.end.timestamp()),
                 ))
-                matched_mail_ids.add(mail.msg_id or mail.subject)
+                matched_mail_keys.add(mail_key)
                 break
 
     # 2. Calendar clashes and tight buffers (timed events only)
@@ -161,6 +214,7 @@ def analyze_comms(
                 reason=why,
                 suggested_action="Prüfe Fahrzeit/Puffer oder verschiebe einen der beiden Termine.",
                 match_text=f"calendar clash {a.title} {b.title}",
+                expires_at=int(max(a.end, b.end).timestamp()),
             ))
 
     # 3. Important upcoming calendar events (travel, doctor, deadline, or explicit location within 24h)
@@ -180,51 +234,127 @@ def analyze_comms(
             reason=f"Steht an am {when_str}{loc_part}.",
             suggested_action="Soll ich dir rechtzeitig vor Aufbruch eine Erinnerung oder Checkliste setzen?",
             match_text=f"upcoming event {ev.title} {ev.location}",
+            expires_at=int(ev.end.timestamp()),
         ))
 
-    # 4. Actionable unread emails (strict bulk/newsletter noise filtering)
+    # 4. Actionable & VIP unread emails (strict bulk/newsletter noise filtering + smart calendar cross-check)
     for mail in mails:
         if not mail.unread:
             continue
-        key = mail.msg_id or mail.subject
-        if key in matched_mail_ids:
+        acct = mail.account_label.strip()
+        mail_key = f"{acct}:{mail.msg_id or mail.subject}"
+        if mail_key in matched_mail_keys:
             continue
         sender_low = mail.sender.lower()
         if any(ign in sender_low for ign in extra_ignores):
             continue
-        is_bulk = bool(_BULK_SENDER_RE.search(sender_low))
-        is_tx_urgent = bool(_TRANSACTIONAL_URGENT_RE.search(mail.subject))
-        is_actionable = bool(_ACTIONABLE_MAIL_RE.search(mail.subject))
 
-        if is_bulk and not is_tx_urgent:
-            continue
-        if not (is_tx_urgent or is_actionable):
+        is_vip = any(vip in sender_low for vip in extra_vips)
+        if not is_vip:
+            is_bulk = bool(_BULK_SENDER_RE.search(sender_low))
+            is_tx_urgent = bool(_TRANSACTIONAL_URGENT_RE.search(mail.subject))
+            is_actionable = bool(_ACTIONABLE_MAIL_RE.search(mail.subject))
+            if is_bulk and not is_tx_urgent:
+                continue
+            if not (is_tx_urgent or is_actionable):
+                continue
+
+        is_invite = bool(_INVITE_MAIL_RE.search(mail.subject))
+        cal_match = _match_invite_in_calendar(mail.subject, events) if is_invite else None
+        if cal_match is not None and cal_match.response_status == "accepted":
+            # Already present AND confirmed/accepted in calendar -> zero duplicate noise!
             continue
 
         is_appointment = bool(_APPOINTMENT_MAIL_RE.search(mail.subject))
-        action = (
-            "Zuerst im Kalender prüfen/eintragen (und bei Bedarf Erinnerung oder Notiz im Family Brain ergänzen)."
-            if is_appointment
-            else "Im Chat zusammenfassen lassen, beantworten oder eine Nachfass-Erinnerung anlegen."
+        if cal_match is not None:
+            action = "Steht bereits im Kalender — ggf. nur noch zusagen oder prüfen."
+        elif is_appointment:
+            action = "Zuerst im Kalender prüfen/eintragen (und bei Bedarf Erinnerung oder Notiz im Family Brain ergänzen)."
+        else:
+            action = "Im Chat zusammenfassen lassen, beantworten oder eine Nachfass-Erinnerung anlegen."
+
+        acct_tag = f"[{acct}] " if (multi_account and acct) else ""
+        prefix = "VIP-Mail" if is_vip else "Wichtige Mail"
+        backend_label = f"{mail.source_backend}/{acct}" if (multi_account and acct) else mail.source_backend
+        vip_note = " (VIP-Absender)" if is_vip else ""
+        fp_core = (
+            f"mail:{mail.source_backend}:{acct}:{mail.msg_id or mail.subject.lower()}"
+            if (multi_account and acct)
+            else f"mail:{mail.source_backend}:{mail.msg_id or mail.subject.lower()}"
         )
-        fp = _sha(f"mail:{mail.source_backend}:{mail.msg_id or mail.subject.lower()}")
+        src_key = f"{acct or 'default'}:{mail.msg_id}" if mail.msg_id else ""
         findings.append(CommsFinding(
-            fingerprint=fp,
+            fingerprint=_sha(fp_core),
             source="mail",
-            title=f"Wichtige Mail: {mail.subject[:65] or '(Ohne Betreff)'}",
-            reason=f"Ungelesene Mail von {_short_sender(mail.sender)} (via {mail.source_backend}, ungelesen belassen).",
+            title=f"{acct_tag}{prefix}: {mail.subject[:95] or '(Ohne Betreff)'}",
+            reason=f"Ungelesene Mail von {_short_sender(mail.sender)}{vip_note} (via {backend_label}, ungelesen belassen).",
             suggested_action=action,
             match_text=f"unread mail {mail.sender} {mail.subject}",
+            source_key=src_key,
         ))
 
     return findings
+
+
+def _extract_subject_day_months(text: str) -> set[tuple[int, int]]:
+    """Extract explicit (day, month) tuples mentioned in an invite subject."""
+    found: set[tuple[int, int]] = set()
+    for m in _DATE_DMY_NUM_RE.finditer(text or ""):
+        d, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            found.add((d, mo))
+    for m in _DATE_DM_NAME_RE.finditer(text or ""):
+        d = int(m.group(1))
+        mo = _MONTH_NAME_MAP.get(m.group(2).lower().rstrip("."), 0)
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            found.add((d, mo))
+    for m in _DATE_ISO_RE.finditer(text or ""):
+        mo, d = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            found.add((d, mo))
+    return found
+
+
+def _match_invite_in_calendar(subject: str, events: Sequence[CalendarEvent]) -> Optional[CalendarEvent]:
+    """Check whether a calendar-invitation email corresponds to an already-loaded calendar event."""
+    if not events or not subject:
+        return None
+    stripped = _INVITE_MAIL_RE.sub("", subject).strip()
+    if not stripped:
+        return None
+    subj_dates = _extract_subject_day_months(stripped)
+    subj_tokens = _topic_tokens(stripped)
+    if not subj_tokens:
+        return None
+
+    best_match: Optional[CalendarEvent] = None
+    for ev in events:
+        if subj_dates and (ev.start.day, ev.start.month) not in subj_dates:
+            continue
+        ev_tokens = _topic_tokens(ev.title)
+        if not ev_tokens:
+            continue
+        shared = subj_tokens & ev_tokens
+        if not shared:
+            continue
+        is_match = (
+            len(shared) >= 2
+            or (len(shared) == 1 and any(len(t) >= 5 for t in shared) and len(ev_tokens) <= 3)
+        )
+        if not is_match:
+            continue
+        if ev.response_status == "accepted":
+            return ev
+        if best_match is None:
+            best_match = ev
+    return best_match
 
 
 def _topic_tokens(text: str) -> set[str]:
     return {
         w.lower()[:6]
         for w in _WORD_RE.findall(text or "")
-        if w.lower() not in _STOPWORDS
+        if not w.isdigit() and w.lower() not in _STOPWORDS
     }
 
 
