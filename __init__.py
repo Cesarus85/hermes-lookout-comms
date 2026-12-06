@@ -16,6 +16,15 @@ from typing import Any
 from .commands import CommsController
 from .config import CommsConfig, read_comms_config_from_ctx
 from .imap_idle import MultiImapIdleManager
+from .llm_triage import (
+    TRIAGE_INSTRUCTIONS,
+    TRIAGE_SYSTEM_PROMPT,
+    TRIAGE_TASK_DEFAULTS,
+    TRIAGE_TASK_DESCRIPTION,
+    TRIAGE_TASK_DISPLAY_NAME,
+    TRIAGE_TASK_KEY,
+    build_triage_prompt_input,
+)
 from .store import CommsStore
 from .tools import (
     COMMS_RULES_SCHEMA,
@@ -24,7 +33,7 @@ from .tools import (
     build_comms_rules_handler,
 )
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 
 def _start_periodic_poller(
@@ -102,6 +111,40 @@ def register(ctx: Any) -> None:
     def _sync_realtime() -> None:
         idle_manager.sync(_get_config(), runtime_allowed=hasattr(ctx, "register_idle_task"))
 
+    registered_aux_task = False
+    if hasattr(ctx, "register_auxiliary_task"):
+        try:
+            ctx.register_auxiliary_task(
+                TRIAGE_TASK_KEY,
+                display_name=TRIAGE_TASK_DISPLAY_NAME,
+                description=TRIAGE_TASK_DESCRIPTION,
+                defaults=dict(TRIAGE_TASK_DEFAULTS),
+            )
+            registered_aux_task = True
+        except Exception:
+            registered_aux_task = False
+
+    def _has_llm_provider() -> bool:
+        llm = getattr(ctx, "llm", None)
+        return llm is not None and hasattr(llm, "complete_structured")
+
+    def _llm_triage_caller(sender: str, subject: str) -> Any:
+        llm = getattr(ctx, "llm", None)
+        if llm is None or not hasattr(llm, "complete_structured"):
+            raise RuntimeError("ctx.llm.complete_structured is unavailable")
+        return llm.complete_structured(
+            instructions=TRIAGE_INSTRUCTIONS,
+            system_prompt=TRIAGE_SYSTEM_PROMPT,
+            input=[{"type": "text", "text": build_triage_prompt_input(sender, subject)}],
+            json_mode=True,
+            schema_name="lookout_mail_triage",
+            temperature=0.0,
+            max_tokens=512,
+            timeout=25.0,
+            purpose="lookout_mail_triage",
+            task=TRIAGE_TASK_KEY if registered_aux_task else None,
+        )
+
     controller = CommsController(
         store=store,
         get_config=_get_config,
@@ -113,6 +156,8 @@ def register(ctx: Any) -> None:
         sync_realtime=_sync_realtime,
         idle_snapshot_provider=idle_manager.snapshot,
         idle_snapshots_provider=idle_manager.snapshots,
+        llm_triage_caller=_llm_triage_caller if _has_llm_provider() else None,
+        has_llm_provider=_has_llm_provider,
     )
     controller_holder.append(controller)
 
@@ -128,12 +173,12 @@ def register(ctx: Any) -> None:
     ctx.register_command(
         "comms",
         controller.handle_slash,
-        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, warmup, vip, ignore, mail, calendar, realtime, doctor)",
-        args_hint="[status|mode|scan|inbox|warmup|vip|ignore|mail|calendar|realtime|doctor]",
+        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, warmup, vip, ignore, mail, calendar, realtime, triage, doctor)",
+        args_hint="[status|mode|scan|inbox|warmup|vip|ignore|mail|calendar|realtime|triage|doctor]",
     )
     ctx.register_cli_command(
         "comms",
-        help="Manage hermes-lookout-comms (status, mode, scan, inbox, warmup, vip, ignore, mail, calendar, realtime, doctor, teardown)",
+        help="Manage hermes-lookout-comms (status, mode, scan, inbox, warmup, vip, ignore, mail, calendar, realtime, triage, doctor, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )

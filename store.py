@@ -33,6 +33,17 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 CREATE INDEX IF NOT EXISTS idx_comms_findings_time
     ON findings (created_at);
+CREATE TABLE IF NOT EXISTS triage_cache (
+    cache_key TEXT PRIMARY KEY,
+    actionable INTEGER NOT NULL,
+    priority TEXT NOT NULL DEFAULT 'normal',
+    reason TEXT NOT NULL DEFAULT '',
+    suggested_action TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comms_triage_cache_time
+    ON triage_cache (created_at);
 """
 
 
@@ -253,6 +264,92 @@ class CommsStore:
         with self._lock:
             conn = self._connect()
             return int(conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0])
+
+    # ── Stage 2 AI header triage cache ────────────────────────────────────
+
+    def get_triage_cache(self, cache_key: str) -> Optional[dict[str, Any]]:
+        key = str(cache_key or "").strip()[:64]
+        if not key:
+            return None
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT * FROM triage_cache WHERE cache_key = ?",
+                (key,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def put_triage_cache(
+        self,
+        cache_key: str,
+        *,
+        actionable: bool,
+        priority: str = "normal",
+        reason: str = "",
+        suggested_action: str = "",
+        model: str = "",
+        now_ts: Optional[int] = None,
+    ) -> None:
+        key = str(cache_key or "").strip()[:64]
+        if not key:
+            return
+        now = int(time.time() if now_ts is None else now_ts)
+        prio = "high" if str(priority or "").strip().lower() == "high" else "normal"
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO triage_cache
+                        (cache_key, actionable, priority, reason, suggested_action, model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        1 if actionable else 0,
+                        prio,
+                        str(reason or "")[:200],
+                        str(suggested_action or "")[:200],
+                        str(model or "")[:80],
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def prune_triage_cache(self, max_age_days: int = 30, *, now_ts: Optional[int] = None) -> int:
+        now = int(time.time() if now_ts is None else now_ts)
+        cutoff = now - max(1, int(max_age_days)) * 86400
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM triage_cache WHERE created_at < ?", (cutoff,))
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def clear_triage_cache(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM triage_cache")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def count_triage_cache(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            return int(conn.execute("SELECT COUNT(*) FROM triage_cache").fetchone()[0])
 
 
 def format_timestamp(ts: int) -> str:

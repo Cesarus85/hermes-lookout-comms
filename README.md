@@ -2,26 +2,118 @@
 
 A strictly **read-only Email & Calendar companion plugin** for **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** and **[`hermes-lookout`](https://github.com/Cesarus85/hermes-lookout)** — bundled with the ready-to-install **Hermes Lookout Complete Pack** (`hermes-pack-comms.yaml`).
 
-Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDLE`** with zero polling and zero LLM tokens while idle), read-only **VIP contact warmup**, natural-language rule management (`comms_rules`), and cross-source **Mail ↔ Calendar conflict detection** — without ever risking accidental sends, read-flag changes, or calendar edits.
+Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDLE`** with zero polling and zero LLM tokens while idle), a transparent **2-Stage Hybrid Triage Pipeline** (0-token deterministic Stage 1 + optional opt-in headers-only AI Stage 2), read-only **VIP contact warmup**, natural-language rule management (`comms_rules`), and cross-source **Mail ↔ Calendar conflict detection** — without ever risking accidental sends, read-flag changes, or calendar edits.
 
 ---
 
-## Security & Zero-Residue Guarantees
+## Security, Privacy & Zero-Residue Guarantees
 
 - **Strictly read-only by design:**
   - **Never sends, drafts, deletes, or moves emails.**
   - **Never sets the `\Seen` flag** — uses `IMAP EXAMINE INBOX` (server-enforced read-only), `IMAP BODY.PEEK`, `himalaya envelope list`, and `gog --gmail-no-send --enable-commands=gmail.search`.
+  - **Never reads email bodies** — even when optional Stage 2 AI triage is enabled, **only** sanitized `From` and `Subject` headers are ever inspected.
   - **Never creates, edits, or deletes calendar events** — `google_oauth` performs strictly HTTP `GET` requests and keeps OAuth token refreshes purely in RAM (never rewriting `google_token.json`).
-- **Zero-residue & profile-isolated:** Never touches `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, `google_token.json`, or unrelated `config.yaml` keys. All plugin state lives solely in `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db`.
-- **Zero external Python dependencies:** 100% Python standard library. Passes `hermes plugins validate` with `security scan — safe`, `no core override`, and verified `declared tools`.
-- **Safe default (`shadow` mode):** Collects findings locally (`/comms inbox`) first; only forwards events over Hermes's official plugin event bus (`hermes-lookout-comms:finding` & `:resolve`) after you run `/comms mode active`.
+- **Zero-residue & profile-isolated:** Never touches `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, `google_token.json`, or unrelated `config.yaml` keys. All plugin state (dedup ledger + Stage 2 triage cache) lives solely in `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db`.
+- **Zero external Python dependencies:** 100% Python standard library. Passes `hermes plugins validate` with `security scan — safe`, `no core override`, `runs in the plugin host`, and verified `declared tools`.
+- **Safe defaults:** Starts in `shadow` mode (local preview only) with Stage 2 AI triage **`off`** (`0` LLM tokens out of the box).
+
+---
+
+## 2-Stage Hybrid Detection Architecture (`v0.5.0`)
+
+`hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters or obvious signals:
+
+```text
+Unread Mail Envelope (From + Subject only — never bodies)
+   │
+   ├─► Stage 1: Deterministic Engine (ALWAYS ON — 0 LLM tokens)
+   │     1. Mail ↔ Calendar Clash (reschedule/cancel matching an upcoming event)   → [HIGH] Finding
+   │     2. Ignore Senders (/comms ignore)                                       → Dropped
+   │     3. VIP Senders (/comms vip)                                             → [HIGH] VIP Mail
+   │     4. Bulk / Newsletter / NoReply (except urgent transactional alerts)     → Dropped
+   │     5. Calendar-Invite Cross-Check (accepted in calendar → zero duplicates) → Skipped / Tailored
+   │     6. Keywords, German compounds & human time/day cues (promo-guarded)     → Important Mail
+   │     7. Promo / Marketing subjects (Rabatt, Sale, % off, Newsletter, …)      → Dropped
+   │
+   └─► Remaining Ambiguous Human Email (no Stage 1 keyword or time cue)
+         │
+         ├─ Stage 2 OFF (default): Skipped cleanly (0 tokens) — reported in `/comms scan` filter summary
+         └─ Stage 2 ON (/comms triage on):
+              • Checks persistent SQLite cache (`triage_cache` in `comms.db`) first → 0 tokens on repeat scans
+              • Evaluates up to `max_llm_triage_per_scan` (default 5) uncached human mails via Hermes `ctx.llm`
+              • Sends ONLY `From` + `Subject` (max 160 / 200 chars, newlines stripped)
+              • Caches both positive & negative decisions for 30 days (fail-open on errors/timeouts)
+              • Actionable results emit `AI Triage Mail: …` with full read/archive auto-resolve!
+```
+
+### Stage 1: Deterministic Rules (Default, 0 LLM Tokens)
+
+1. **Mail ↔ Calendar Clash Detection *(high priority)*:** Spots unread emails mentioning a reschedule or cancellation (`rescheduled`, `cancelled`, `moved to`, `verschoben`, `abgesagt`) that match an upcoming calendar event.
+2. **Smart Calendar-Invite Cross-Check:** Compares invitation emails (*"Invitation: …"*, *"Updated Invitation: …"*, *"Einladung: …"*) against loaded calendar events (date-aware):
+   - Already in your calendar **and accepted** (`responseStatus == "accepted"`) → **skipped** (zero duplicate noise).
+   - Already in your calendar, still **unconfirmed** (`needsAction` / `tentative`) → kept with tailored hint *"Already on your calendar — just review or RSVP if needed."*
+3. **Calendar Overlaps *(high priority)* & Tight Buffers:** Flags timed events on the same day that overlap or leave less than `min_buffer_minutes` (default `15` min) between them.
+4. **Important Upcoming Events (next 24h):** Flights, doctors, deadlines, interviews, or events with an explicit location trigger a timely preparation prompt.
+5. **VIP & Ignore Senders + Strict Newsletter Filter:**
+   - `/comms vip add <address/domain>` — VIP senders **always** pass through as `high` priority (bypassing Adaptive Silence backoff in `hermes-lookout`), labeled `VIP Mail: …`.
+   - `/comms ignore add <address/domain>` — Ignored senders are dropped everywhere, even on urgent subjects.
+   - Bulk/newsletter/noreply spam and promo subjects are filtered automatically while keeping critical transactional alerts (flights, invoices, bookings, delivery alerts), German compound words (*Arzttermin*, *Tischreservierung*, *Zahlungserinnerung*, *Kündigungsfrist*), and concrete human time/day cues (*"Tomorrow mow lawn"*, *"Morgen Rasenmähen"*, *"Friday 16:00 pickup"*).
+   - `/comms scan` prints a compact filter summary (e.g. `Filtered: 2 no-signal, 1 bulk/newsletter`) so you immediately see why any unread email was skipped.
+
+### Stage 2: Optional AI Header Triage (Opt-In, Default `off`)
+
+Some real-world human emails contain neither a keyword nor a date — for example:
+- *"Can you pick up the kids' keys?"*
+- *"Kannst du dich um die Hecke kümmern?"*
+- *"Quick question about the lease"*
+
+Enable optional Stage 2 AI header triage when you want semantic judgment on those remaining ambiguous human emails:
+
+```text
+/comms triage on           # Enable opt-in Stage 2 AI header triage
+/comms triage limit 5      # Cap uncached LLM calls per scan (1..20, default 5)
+/comms triage status       # Inspect toggle, cap, cache size & host ctx.llm readiness
+/comms triage clear-cache  # Clear cached decisions (e.g. after switching models)
+/comms triage off          # Return to 100% 0-token Stage 1 deterministic mode
+```
+
+Or toggle it with one click in the **`hermes-lookout` Web Dashboard / Native Desktop Panel** (*Mail & Calendar* tab) or naturally in chat (*"turn on AI mail header triage"*).
+
+#### Privacy, Cost & Reliability Guarantees for Stage 2
+
+- **Headers only — never bodies:** Physically restricted to `MailEnvelope.sender` and `MailEnvelope.subject` (control characters collapsed, capped at 160 / 200 chars). Email bodies are never fetched or transmitted.
+- **Evaluate at most once per email:** Every decision (both `actionable=true` and `actionable=false`) is cached for 30 days in `triage_cache` inside `plugin-data/hermes-lookout-comms/comms.db`. Repeated 30-minute scans or IMAP IDLE wakes make **0 LLM calls** for already-evaluated emails.
+- **Zero wasted calls on spam or obvious mail:** Ignored senders, bulk/newsletters, promotional subjects, VIPs, and Stage 1 keyword/time matches **never** invoke Stage 2.
+- **Bounded per-scan cap:** `mail.max_llm_triage_per_scan` (default `5`, configurable `1..20`) prevents token spikes if an inbox has a backlog of unread mail. Overflow emails are deferred to later scans without losing them.
+- **Fail-open & host-managed:** Runs through Hermes Agent's official host-owned `ctx.llm.complete_structured(...)` facade (so the plugin never sees API keys and stays compatible with `plugins.isolation: host`). Any timeout, offline model, or malformed output fails open silently without breaking Stage 1 scans and without caching transient errors.
+
+#### Dedicated Model Routing (`auxiliary.lookout_mail_triage`)
+
+`hermes-lookout-comms` registers its own auxiliary task slot **`lookout_mail_triage`** with Hermes Agent (`provider: auto` by default, following your active Hermes route). To run Stage 2 triage on a dedicated fast local model (Ollama, vLLM, LM Studio, DGX Spark, etc.) or a low-cost router model without changing your main chat model, add an optional block to `<HERMES_HOME>/config.yaml`:
+
+```yaml
+auxiliary:
+  lookout_mail_triage:
+    provider: custom:MyLocalServer   # or ollama, openrouter, etc.
+    model: qwen3-8b                  # fast lightweight model
+    reasoning_effort: none           # optional: skip thinking tokens for sub-second triage
+    timeout: 25
+```
+
+---
+
+## Read-Only Warmup, Natural-Language Tool & Auto-Resolve
+
+- **Read-Only 0-Token Contact Warmup (`/comms warmup`):** Inspects only recent `From` + `Date` envelope headers (never fetches bodies, never sets `\Seen`, never auto-adds anything) and suggests recurring human correspondents (≥ 2 emails) as VIP candidates.
+- **Natural-Language Agent Tool (`comms_rules`):** Just talk to your agent — *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"turn on AI mail header triage"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*.
+- **Automatic Auto-Resolve (`hermes-lookout-comms:resolve`):** As soon as a notified email (Stage 1 or Stage 2) is read/archived or a notified calendar event ends, `hermes-lookout-comms` signals `hermes-lookout` to automatically close (`resolved`) the matching inbox item — fail-safe: mail auto-resolve runs only after an error-free scan and guards against `max_messages` truncation.
 
 ---
 
 ## Supported Backends (macOS & Linux)
 
 ### Email (`mail.backend: auto | himalaya | gog | imap` + optional Realtime `IMAP IDLE`)
-- **Realtime Mode (`/comms realtime on`, RFC 2177 `IMAP IDLE` + fail-open RFC 2971 `IMAP ID`):** Keeps a single sleeping TLS connection open using **`EXAMINE INBOX`** (read-only enforced by the IMAP server). Sends a fail-open RFC 2971 client `ID` right after login for broader provider compatibility, uses **0 polling and 0 LLM tokens while idle**, and reacts within ~2–5 seconds when a new email arrives. Works with any standard IMAP provider (Gmail, Fastmail, iCloud, GMX, Posteo, Proton Bridge, Office 365 with IMAP, self-hosted Dovecot/Cyrus) via either `LOOKOUT_IMAP_*` env vars (with seamless fallback to legacy `PROACTIVE_IMAP_*`) or existing `himalaya` accounts.
+- **Realtime Mode (`/comms realtime on`, RFC 2177 `IMAP IDLE` + fail-open RFC 2971 `IMAP ID`):** Keeps a single sleeping TLS connection open using **`EXAMINE INBOX`** (read-only enforced by the IMAP server). Sends a fail-open RFC 2971 client `ID` right after login for broader provider compatibility, tracks `EXPUNGE` decrements so rapid delete-then-receive sequences always wake, uses **0 polling and 0 LLM tokens while idle**, and reacts within ~2–5 seconds when a new email arrives. Works with any standard IMAP provider (Gmail, Fastmail, iCloud, GMX, Posteo, Proton Bridge, Office 365 with IMAP, self-hosted Dovecot/Cyrus) via either `LOOKOUT_IMAP_*` env vars (with seamless fallback to legacy `PROACTIVE_IMAP_*`) or existing `himalaya` accounts.
 - **`imap` *(recommended for headless Linux servers — zero extra CLI tools)*:** Pure Python stdlib `imaplib.IMAP4_SSL` + `BODY.PEEK`. Credentials are read solely from `<HERMES_HOME>/.env`:
   ```dotenv
   LOOKOUT_IMAP_HOST=imap.example.com
@@ -38,25 +130,6 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
   LOOKOUT_CALENDAR_ICS_URL="https://calendar.google.com/calendar/ical/..."
   ```
 - **`gog`:** Uses `gog calendar events --enable-commands=calendar.events`.
-
----
-
-## What Gets Detected (`v0.4.1`, 0 LLM tokens, deterministic)
-
-1. **Mail ↔ Calendar Clash Detection *(high priority)*:** Spots unread emails mentioning a reschedule or cancellation (`rescheduled`, `cancelled`, `moved to`, `verschoben`, `abgesagt`) that match an upcoming calendar event.
-2. **Smart Calendar-Invite Cross-Check:** Compares invitation emails (*"Invitation: …"*, *"Updated Invitation: …"*, *"Einladung: …"*) against loaded calendar events (date-aware):
-   - Already in your calendar **and accepted** (`responseStatus == "accepted"`) → **skipped** (zero duplicate noise).
-   - Already in your calendar, still **unconfirmed** (`needsAction` / `tentative`) → kept with tailored hint *"Already on your calendar — just review or RSVP if needed."*
-3. **Calendar Overlaps *(high priority)* & Tight Buffers:** Flags timed events on the same day that overlap or leave less than `min_buffer_minutes` (default `15` min) between them.
-4. **Important Upcoming Events (next 24h):** Flights, doctors, deadlines, interviews, or events with an explicit location trigger a timely preparation prompt.
-5. **VIP & Ignore Senders + Strict Newsletter Filter:**
-   - `/comms vip add <address/domain>` — VIP senders **always** pass through as `high` priority (bypassing Adaptive Silence backoff in `hermes-lookout`), labeled `VIP Mail: …`.
-   - `/comms ignore add <address/domain>` — Ignored senders are dropped everywhere, even on urgent subjects.
-   - Bulk/newsletter/noreply spam and promo subjects are filtered automatically while keeping critical transactional alerts (flights, invoices, bookings, delivery alerts), German compound words (*Arzttermin*, *Tischreservierung*, *Zahlungserinnerung*, *Kündigungsfrist*), and concrete human time/day cues (*"Tomorrow mow lawn"*, *"Morgen Rasenmähen"*, *"Friday 16:00 pickup"*).
-   - `/comms scan` reports a compact filter summary (e.g. `Filtered: 2 no-signal, 1 bulk/newsletter`) so you immediately see why any unread email was skipped.
-6. **Read-Only 0-Token Contact Warmup (`/comms warmup`):** Inspects only recent `From` + `Date` envelope headers (never fetches bodies, never sets `\Seen`, never auto-enables anything) and suggests recurring human correspondents (≥ 2 emails) as VIP candidates.
-7. **Natural-Language Agent Tool (`comms_rules`):** Just talk to your agent — *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*.
-8. **Automatic Auto-Resolve (`hermes-lookout-comms:resolve`):** As soon as a notified email is read/archived or a notified calendar event ends, `hermes-lookout-comms` signals `hermes-lookout` to automatically close (`resolved`) the matching inbox item — fail-safe: mail auto-resolve runs only after an error-free scan and guards against `max_messages` truncation.
 
 ---
 
@@ -78,21 +151,23 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 /comms inbox                         # Review recorded local findings
 /comms mode active                   # Forward findings & auto-resolves to hermes-lookout
 /comms realtime on                   # Enable near-instant IMAP IDLE (EXAMINE INBOX, read-only)
+/comms triage on                     # Optional: enable Stage 2 headers-only AI triage (default off)
 ```
 
 ---
 
 ## Command Reference
 
-### In-Chat Slash Commands (`/comms`)
+### In-Chat Slash Commands (`/comms`) & CLI (`hermes comms ...`)
 
 | Command | Description |
 | --- | --- |
-| `/comms status` | Show active mode, backends, accounts, VIP/Ignore counts, calendars & IMAP IDLE status |
+| `/comms status` | Show mode, backends, accounts, VIP/Ignore counts, Stage 2 triage state, calendars & IMAP IDLE |
 | `/comms mode <off\|shadow\|active>` | Switch operating mode (`active` forwards findings & resolves to `hermes-lookout`) |
-| `/comms scan` | Trigger an immediate read-only Mail & Calendar scan |
+| `/comms scan` | Trigger an immediate read-only Mail & Calendar scan (shows filter & AI triage stats) |
 | `/comms inbox [clear]` | List or clear locally recorded findings |
 | `/comms warmup [limit]` | Suggest recurring human VIP candidates from recent envelope headers (read-only, 0 tokens) |
+| `/comms triage <on\|off\|status\|limit <1..20>\|clear-cache>` | Toggle or configure optional Stage 2 headers-only AI mail triage (default `off`) |
 | `/comms realtime <on\|off\|status>` | Toggle or inspect RFC 2177 `IMAP IDLE` realtime watching |
 | `/comms vip [list\|add <addr>\|remove <addr>\|clear]` | Manage VIP senders (always pass through as `[HIGH]`) |
 | `/comms ignore [list\|add <addr>\|remove <addr>\|clear]` | Manage ignored senders (always dropped) |
@@ -100,7 +175,7 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 | `/comms mail accounts [list\|add <name>\|remove <name>\|clear]` | Monitor multiple email accounts in parallel (adds `[account]` tags & per-account IDLE) |
 | `/comms calendar <on\|off\|list\|add <id>\|remove <id>\|discover>` | Manage calendars or discover readable Google Calendars via read-only GET |
 | `/comms interval <hours>` | Set fallback polling interval (`0.25` to `168` hours, default `0.5` = 30 min) |
-| `/comms doctor` | Verify detected backends, read-only guarantees & zero-residue status |
+| `/comms doctor` | Verify detected backends, Stage 2 `ctx.llm` readiness, read-only guarantees & zero-residue status |
 
 ### Clean Uninstall (Zero Residue)
 
@@ -117,4 +192,4 @@ hermes plugins remove hermes-lookout-comms
 python3 -W error -m unittest discover -s tests -v
 ```
 
-*(Note: Both English and German email subjects, appointment keywords, and invitation formats are supported out of the box.)*
+*(Note: Both English and German email subjects, appointment keywords, invitation formats, and optional Stage 2 header triage are supported out of the box.)*

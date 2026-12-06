@@ -12,6 +12,7 @@ from .analyzer import CommsFinding, analyze_comms_with_stats, suggest_vip_candid
 from .calendar_reader import list_google_calendars, read_upcoming_events, resolve_google_token_path
 from .config import VALID_MODES, CommsConfig, resolve_env_value
 from .imap_idle import IdleWatcherSnapshot
+from .llm_triage import run_stage2_llm_triage
 from .mail_reader import find_binary, read_recent_headers_for_warmup, read_unread_mail
 from .store import CommsStore, format_timestamp
 
@@ -28,6 +29,10 @@ class CommsScanResult:
     errors: tuple[str, ...]
     resolved_count: int = 0
     filter_summary: str = ""
+    triage_calls: int = 0
+    triage_cache_hits: int = 0
+    triage_promoted: int = 0
+    triage_skipped_cap: int = 0
 
 
 class CommsController:
@@ -51,6 +56,8 @@ class CommsController:
         sync_realtime: Optional[Callable[[], None]] = None,
         idle_snapshot_provider: Optional[Callable[[], IdleWatcherSnapshot]] = None,
         idle_snapshots_provider: Optional[Callable[[], dict[str, IdleWatcherSnapshot]]] = None,
+        llm_triage_caller: Optional[Callable[[str, str], Any]] = None,
+        has_llm_provider: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._store = store
         self._get_config = get_config
@@ -67,6 +74,8 @@ class CommsController:
         self._sync_realtime = sync_realtime
         self._idle_snapshot_provider = idle_snapshot_provider
         self._idle_snapshots_provider = idle_snapshots_provider
+        self._llm_triage_caller = llm_triage_caller
+        self._has_llm_provider = has_llm_provider or (lambda: llm_triage_caller is not None)
 
     def run_idle_tick(self, _run: Any = None) -> Optional[str]:
         cfg = self._get_config()
@@ -105,6 +114,29 @@ class CommsController:
             multi_account=multi_account,
             now_dt=now_dt,
         )
+
+        triage_calls = 0
+        triage_cache_hits = 0
+        triage_promoted = 0
+        triage_skipped_cap = 0
+        if cfg.mail.llm_triage and analyze_stats.ambiguous_human_mails:
+            if self._llm_triage_caller is not None:
+                triage_res = run_stage2_llm_triage(
+                    analyze_stats.ambiguous_human_mails,
+                    store=self._store,
+                    llm_caller=self._llm_triage_caller,
+                    max_calls=cfg.mail.max_llm_triage_per_scan,
+                    multi_account=multi_account,
+                    now_ts=now_ts,
+                )
+                triage_calls = triage_res.llm_calls
+                triage_cache_hits = triage_res.cache_hits
+                triage_promoted = len(triage_res.findings)
+                triage_skipped_cap = triage_res.skipped_cap
+                findings.extend(triage_res.findings)
+                errors.extend(triage_res.errors)
+            else:
+                errors.append("AI triage enabled, but host ctx.llm is unavailable in this context.")
 
         new_items: list[CommsFinding] = []
         emitted_count = 0
@@ -156,6 +188,10 @@ class CommsController:
             errors=tuple(errors),
             resolved_count=resolved_count,
             filter_summary=analyze_stats.format_summary(),
+            triage_calls=triage_calls,
+            triage_cache_hits=triage_cache_hits,
+            triage_promoted=triage_promoted,
+            triage_skipped_cap=triage_skipped_cap,
         )
 
     def _auto_resolve_completed(
@@ -260,6 +296,8 @@ class CommsController:
             return self._handle_warmup(tokens[1:])
         if sub == "realtime":
             return self._handle_realtime(tokens[1:])
+        if sub == "triage":
+            return self._handle_triage(tokens[1:])
         if sub == "calendar":
             return self._handle_calendar(tokens[1:])
         if sub == "interval":
@@ -466,6 +504,47 @@ class CommsController:
             )
         return "Realtime email watching (`IMAP IDLE`) is now **`off`** (periodic interval scan continues)."
 
+    def _handle_triage(self, args: list[str]) -> str:
+        cfg = self._get_config().mail
+        cached = self._store.count_triage_cache()
+        llm_ready = "ready (`ctx.llm`)" if self._has_llm_provider() else "unavailable in this context"
+        if not args or args[0].lower() == "status":
+            state = "on" if cfg.llm_triage else "off (0 tokens)"
+            return "\n".join([
+                f"**Optional Stage 2 AI Header Triage:** `{state}`",
+                f"- Per-scan cap: `{cfg.max_llm_triage_per_scan}` uncached ambiguous human mail(s) | Cached decisions: `{cached}` | Host LLM: {llm_ready}",
+                "- Scope: strictly headers-only (`From` + `Subject`, never bodies); bulk, promo, VIP & Stage 1 matches never hit the LLM.",
+                "- Model routing: follows Hermes default unless pinned under `auxiliary.lookout_mail_triage` in `config.yaml`.",
+                "- Usage: `/comms triage <on|off|status|limit <1..20>|clear-cache>`",
+            ])
+
+        action = args[0].lower()
+        if action == "on":
+            self._set_config("mail.llm_triage", True)
+            return (
+                "Optional Stage 2 **AI Header Triage** is now **`on`**.\n"
+                f"- Strictly headers-only (`From` + `Subject`, never email bodies), cached per email in `comms.db`, "
+                f"max `{cfg.max_llm_triage_per_scan}` uncached call(s)/scan.\n"
+                "- Bulk/newsletters, promo subjects, VIPs, and Stage 1 keyword/time matches remain 0 tokens.\n"
+                "- Tip: optionally pin a fast or local model under `auxiliary.lookout_mail_triage` in `config.yaml`."
+            )
+        if action == "off":
+            self._set_config("mail.llm_triage", False)
+            return "Optional Stage 2 **AI Header Triage** is now **`off`** (back to 100% 0-token Stage 1 deterministic rules)."
+        if action == "limit" and len(args) >= 2:
+            try:
+                val = int(args[1])
+            except ValueError:
+                return "Please provide an integer between `1` and `20` (e.g. `/comms triage limit 5`)."
+            if val < 1 or val > 20:
+                return "Allowed range for `max_llm_triage_per_scan`: `1` to `20`."
+            self._set_config("mail.max_llm_triage_per_scan", val)
+            return f"Stage 2 AI triage per-scan cap set to **`{val}`** uncached email(s)."
+        if action in {"clear-cache", "clear_cache", "clear"}:
+            cleared = self._store.clear_triage_cache()
+            return f"Cleared `{cleared}` cached Stage 2 AI triage decision(s)."
+        return "Usage: `/comms triage <on|off|status|limit <1..20>|clear-cache>`"
+
     def _format_realtime_summary(self, cfg: CommsConfig) -> str:
         if not cfg.mail.realtime_idle:
             return "`off`"
@@ -542,10 +621,16 @@ class CommsController:
         bridge = "active (`hermes-lookout` loaded)" if self._has_proactive_core() else "standalone"
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         cal_ids = ", ".join(cfg.calendar.calendar_ids)
+        triage_desc = (
+            f"on (headers-only, max={cfg.mail.max_llm_triage_per_scan}/scan, cached={self._store.count_triage_cache()})"
+            if cfg.mail.llm_triage
+            else "off (0 tokens)"
+        )
         return "\n".join([
             f"**hermes-lookout-comms** (profile `{self._profile_name_provider()}`)",
             f"- Mode: `{cfg.mode}` | Event bridge: {bridge}",
             f"- Email (read-only): `{'on' if cfg.mail.enabled else 'off'}` (backend={cfg.mail.backend}, accounts={accts}, vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)})",
+            f"- Stage 2 AI header triage (opt-in): `{triage_desc}`",
             f"- Realtime email (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
             f"- Calendar (read-only): `{'on' if cfg.calendar.enabled else 'off'}` (backend={cfg.calendar.backend}, calendars=[{cal_ids}], lookahead={cfg.calendar.lookahead_hours}h)",
             f"- Recorded findings: `{self._store.count_findings()}` | Fallback interval: `{cfg.interval_hours}h`",
@@ -554,12 +639,19 @@ class CommsController:
     def format_scan(self, res: CommsScanResult) -> str:
         resolved_part = f" | Auto-resolved: `{res.resolved_count}`" if res.resolved_count else ""
         filtered_part = f" | Filtered: `{res.filter_summary}`" if res.filter_summary else ""
+        triage_part = ""
+        if res.triage_calls or res.triage_cache_hits or res.triage_promoted or res.triage_skipped_cap:
+            cap_note = f", {res.triage_skipped_cap} deferred" if res.triage_skipped_cap else ""
+            triage_part = (
+                f" | AI triage: `{res.triage_calls} call(s), {res.triage_cache_hits} cached, "
+                f"{res.triage_promoted} promoted{cap_note}`"
+            )
         lines = [
             "**Read-Only Mail & Calendar Scan complete**",
             f"- Email: checked `{res.mail_count}` unread (`{res.mail_backend}`) | "
             f"Calendar: checked `{res.calendar_count}` events (`{res.calendar_backend}`)",
             f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-lookout`: `{res.emitted_count}` "
-            f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}{filtered_part}",
+            f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}{filtered_part}{triage_part}",
         ]
         if res.errors:
             lines.append("- Notes: " + " | ".join(res.errors))
@@ -601,6 +693,7 @@ class CommsController:
             f"  lookout_core_bridge:   {'connected' if self._has_proactive_core() else 'standalone (hermes-lookout not loaded)'}",
             f"  mail_backends_found:   himalaya={has_him} (accounts=[{accts}]), gog={has_gog}, imap_env={has_imap}",
             f"  sender_rules:          vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}",
+            f"  ai_header_triage:      {'on' if cfg.mail.llm_triage else 'off'} (headers-only From+Subject, max={cfg.mail.max_llm_triage_per_scan}/scan, cached={self._store.count_triage_cache()}, ctx.llm={'ready' if self._has_llm_provider() else 'unavailable'})",
             f"  cal_backends_found:    google_oauth={has_google_oauth} (ids={list(cfg.calendar.calendar_ids)}), ics_url_env={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
             f"  write_permissions:     NONE (strictly read-only: never sends mail, never sets \\Seen, never edits events)",
             f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json, google_token.json untouched)",
@@ -634,6 +727,7 @@ class CommsController:
             "- `/comms mail <on|off|account <name>|accounts [list|add|remove|clear]>` — manage email accounts",
             "- `/comms calendar <on|off|list|add <id>|remove <id>|discover>` — manage & discover calendars",
             "- `/comms realtime <on|off|status>` — realtime email via `IMAP IDLE` (`EXAMINE INBOX`, read-only)",
+            "- `/comms triage <on|off|status|limit <1..20>|clear-cache>` — optional Stage 2 AI header triage (`From` + `Subject` only, default `off`)",
             "- `/comms interval <hours>` — set fallback scan interval (e.g. `0.5` = 30 min)",
             "- `/comms doctor` — inspect detected backends & read-only guarantees",
         ])
@@ -660,6 +754,8 @@ class CommsController:
         p_cal.add_argument("args", nargs="*")
         p_rt = sub.add_parser("realtime", help="Toggle read-only IMAP IDLE realtime watcher (on | off | status)")
         p_rt.add_argument("value", nargs="?", default="status", choices=["on", "off", "status"])
+        p_tr = sub.add_parser("triage", help="Optional Stage 2 AI header triage (on | off | status | limit <N> | clear-cache)")
+        p_tr.add_argument("args", nargs="*")
         p_td = sub.add_parser("teardown", help="Cleanly reset and optionally purge plugin data")
         p_td.add_argument("--purge", action="store_true", help="Delete plugin-data/hermes-lookout-comms/")
 
@@ -697,6 +793,9 @@ class CommsController:
             return 0
         if cmd == "realtime":
             print(self._handle_realtime([str(getattr(args, "value", "status"))]))
+            return 0
+        if cmd == "triage":
+            print(self._handle_triage([str(a) for a in getattr(args, "args", [])]))
             return 0
         if cmd == "teardown":
             print(self.run_teardown(purge=bool(getattr(args, "purge", False))))

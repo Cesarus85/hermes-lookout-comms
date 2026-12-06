@@ -1,15 +1,16 @@
 """Natural-language agent tool (``comms_rules``) for Hermes Lookout Mail & Calendar.
 
-Allows users to manage VIP/ignore sender rules, discover readable Google Calendars,
-or run read-only contact warmup conversationally (e.g. "treat @school.example as VIP",
-"ignore emails from promo@shop.example", "discover my calendars", or "suggest VIPs from
-my recent inbox") without memorizing slash commands.
+Allows users to manage VIP/ignore sender rules, toggle optional Stage 2 AI header
+triage (From + Subject only, default off), discover readable Google Calendars, or run
+read-only contact warmup conversationally (e.g. "treat @school.example as VIP", "turn on
+AI mail header triage", "ignore emails from promo@shop.example", "discover my calendars",
+or "suggest VIPs from my recent inbox") without memorizing slash commands.
 
 Hard safety boundary:
 - Strictly read-only on email & calendar (never sends mail, never sets ``\\Seen``,
   never edits calendar events).
-- Only mutates local plugin config keys (``mail.vip_senders``, ``mail.ignore_senders``)
-  inside ``plugins.entries.hermes-lookout-comms``.
+- Only mutates local plugin config keys (``mail.vip_senders``, ``mail.ignore_senders``,
+  ``mail.llm_triage``) inside ``plugins.entries.hermes-lookout-comms``.
 """
 
 from __future__ import annotations
@@ -26,10 +27,11 @@ COMMS_RULES_SCHEMA: dict[str, Any] = {
     "name": COMMS_RULES_TOOL_NAME,
     "description": (
         "Inspect or manage Hermes Lookout Mail & Calendar sender rules (VIP/ignore), "
+        "toggle optional Stage 2 AI header triage (From + Subject only, cached, default off), "
         "discover readable Google Calendars, or suggest VIP candidates via strictly read-only "
         "contact warmup when the user asks in natural language (for example: 'treat @school.example "
-        "as VIP', 'ignore newsletters from offers@shop.example', 'discover my calendars', or "
-        "'suggest VIP contacts from my inbox'). Strictly read-only on mail and calendar."
+        "as VIP', 'turn on AI mail header triage', 'ignore newsletters from offers@shop.example', "
+        "'discover my calendars', or 'suggest VIP contacts from my inbox'). Strictly read-only on mail and calendar."
     ),
     "parameters": {
         "type": "object",
@@ -44,11 +46,14 @@ COMMS_RULES_SCHEMA: dict[str, Any] = {
                     "ignore_list",
                     "ignore_add",
                     "ignore_remove",
+                    "triage_status",
+                    "triage_on",
+                    "triage_off",
                     "calendar_list",
                     "calendar_discover",
                     "warmup",
                 ],
-                "description": "Rule or discovery action to perform.",
+                "description": "Rule, triage, or discovery action to perform.",
             },
             "value": {
                 "type": "string",
@@ -92,6 +97,15 @@ def build_comms_rules_handler(controller: CommsController):
             msg = controller.handle_slash(f"{kind} {verb} {value}")
             ok = "was not in" not in msg.lower() and not msg.lower().startswith("usage:")
             return json.dumps({"ok": ok, "action": action, "value": value.lower(), "message": msg})
+
+        if action == "triage_status":
+            return json.dumps({"ok": True, "action": action, "message": controller.handle_slash("triage status")})
+
+        if action == "triage_on":
+            return json.dumps({"ok": True, "action": action, "message": controller.handle_slash("triage on")})
+
+        if action == "triage_off":
+            return json.dumps({"ok": True, "action": action, "message": controller.handle_slash("triage off")})
 
         if action == "calendar_list":
             return json.dumps({"ok": True, "action": action, "message": controller.handle_slash("calendar list")})

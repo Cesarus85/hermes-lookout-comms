@@ -30,6 +30,11 @@ from hermes_lookout_comms_pkg.imap_idle import (
     parse_exists_count,
     resolve_imap_credentials,
 )
+from hermes_lookout_comms_pkg.llm_triage import (
+    build_triage_prompt_input,
+    parse_triage_response,
+    triage_cache_key,
+)
 from hermes_lookout_comms_pkg.mail_reader import (
     MailEnvelope,
     parse_himalaya_envelopes,
@@ -760,6 +765,190 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
 
         self.assertTrue(any(b" ID (" in c for c in sent_cmds))
         self.assertTrue(any(b"IDLE" in c for c in sent_cmds))
+
+    def test_v050_stage2_opt_in_ai_header_triage_cache_cap_and_fail_open(self):
+        from types import SimpleNamespace
+
+        # 1. Default config keeps llm_triage OFF (0 LLM tokens out of the box)
+        default_cfg = load_comms_config({})
+        self.assertFalse(default_cfg.mail.llm_triage)
+        self.assertEqual(default_cfg.mail.max_llm_triage_per_scan, 5)
+
+        # 2. Parser handles structured .parsed, reasoning <think> blocks, fenced JSON, and invalid output
+        d1 = parse_triage_response(SimpleNamespace(
+            parsed={"actionable": True, "priority": "high", "reason": "Urgent family errand", "suggested_action": "Reply soon"},
+            text="",
+            model="qwen4-35b-a3b",
+        ))
+        assert d1 is not None
+        self.assertTrue(d1.actionable)
+        self.assertEqual(d1.priority, "high")
+        self.assertEqual(d1.model, "qwen4-35b-a3b")
+
+        d2 = parse_triage_response(SimpleNamespace(
+            parsed=None,
+            text='<think>Checking if hedge trimming is a task...</think>\n```json\n{"actionable": true, "priority": "normal", "reason": "Personal garden task request", "suggested_action": "Plan time for it"}\n```',
+            model="local-qwen",
+        ))
+        assert d2 is not None
+        self.assertTrue(d2.actionable)
+        self.assertEqual(d2.priority, "normal")
+        self.assertIn("garden task", d2.reason)
+        self.assertIsNone(parse_triage_response("not valid json at all"))
+
+        # Header sanitization collapses newlines so headers cannot inject prompt breaks
+        prompt_in = build_triage_prompt_input("Alice\n<alice@example.org>", "Hecke\r\nschneiden?")
+        self.assertEqual(prompt_in, "From: Alice <alice@example.org>\nSubject: Hecke schneiden?")
+
+        # 3. Full controller flow: Stage 1 + Stage 2 opt-in, headers-only, cache, cap, auto-resolve, fail-open
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommsStore(data_dir=Path(tmp) / "comms")
+            cfg_state: dict = {
+                "mode": "active",
+                "mail": {"account": "gmail", "llm_triage": False, "max_llm_triage_per_scan": 2},
+            }
+
+            def _set_nested(key: str, val):
+                parts = key.split(".")
+                cur = cfg_state
+                for p in parts[:-1]:
+                    cur = cur.setdefault(p, {})
+                cur[parts[-1]] = val
+
+            emitted: list[dict] = []
+            resolved: list[dict] = []
+            llm_calls: list[tuple[str, str]] = []
+            fail_next = [False]
+
+            def _fake_llm(sender: str, subject: str):
+                llm_calls.append((sender, subject))
+                if fail_next[0]:
+                    raise TimeoutError("simulated LLM timeout")
+                if "hecke" in subject.lower():
+                    return SimpleNamespace(
+                        parsed={
+                            "actionable": True,
+                            "priority": "normal",
+                            "reason": "Personal chore request from partner",
+                            "suggested_action": "Reply or schedule time to trim the hedge.",
+                        },
+                        text="",
+                        model="test-model",
+                    )
+                return SimpleNamespace(
+                    parsed={
+                        "actionable": False,
+                        "priority": "normal",
+                        "reason": "Casual social greeting",
+                        "suggested_action": "",
+                    },
+                    text="",
+                    model="test-model",
+                )
+
+            mails_fixture = [
+                # Stage 1 hit (human time cue) -> MUST NOT hit LLM
+                MailEnvelope("1", "Partner <partner@example.org>", "Morgen Rasenmähen", self.now, True, "himalaya", "gmail"),
+                # Bulk newsletter -> MUST NOT hit LLM
+                MailEnvelope("2", "Shop <newsletter@shop.example>", "Wochenangebote", self.now, True, "himalaya", "gmail"),
+                # Promo subject -> MUST NOT hit LLM
+                MailEnvelope("3", "Deals <deals@store.example>", "30% Rabatt auf alles", self.now, True, "himalaya", "gmail"),
+                # Ambiguous human #1 (actionable task without keywords/dates) -> Stage 2 promotes!
+                MailEnvelope("4", "Partner <partner@example.org>", "Kannst du dich um die Hecke kümmern?", self.now, True, "himalaya", "gmail"),
+                # Ambiguous human #2 (casual greeting) -> Stage 2 marks actionable=False and caches!
+                MailEnvelope("5", "Friend <friend@example.org>", "Einfach mal Hallo sagen", self.now, True, "himalaya", "gmail"),
+                # Ambiguous human #3 -> deferred on Scan #2 due to max_llm_triage_per_scan=2!
+                MailEnvelope("6", "Neighbor <n@example.org>", "Wegen dem Zaun", self.now, True, "himalaya", "gmail"),
+            ]
+            active_mails = [list(mails_fixture)]
+
+            ctrl = CommsController(
+                store=store,
+                get_config=lambda: load_comms_config(cfg_state),
+                set_config=_set_nested,
+                profile_name_provider=lambda: "default",
+                emit_finding=lambda p: (emitted.append(p) or 1),
+                emit_resolve=lambda p: (resolved.append(p) or 1),
+                has_proactive_core=lambda: True,
+                mail_reader=lambda _c, **_kw: (list(active_mails[0]), "himalaya", None),
+                calendar_reader=lambda _c, **_kw: ([], "ics", None),
+                now_provider=lambda: self.now,
+                llm_triage_caller=_fake_llm,
+            )
+
+            # Scan 1: llm_triage=False -> 0 LLM calls, only Stage 1 ("Morgen Rasenmähen") emitted
+            res1 = ctrl.run_scan(force=True)
+            self.assertEqual(len(llm_calls), 0)
+            self.assertEqual(res1.triage_calls, 0)
+            self.assertEqual(len(res1.new_findings), 1)
+            self.assertIn("Morgen Rasenmähen", res1.new_findings[0].title)
+
+            # Enable via slash command /comms triage on
+            out_on = ctrl.handle_slash("triage on")
+            self.assertIn("on", out_on.lower())
+            self.assertTrue(load_comms_config(cfg_state).mail.llm_triage)
+
+            # Scan 2: Stage 2 runs ONLY on ambiguous human mails up to cap=2 (id 4 & id 5; id 6 deferred!)
+            res2 = ctrl.run_scan(force=True)
+            self.assertEqual(res2.triage_calls, 2)
+            self.assertEqual(res2.triage_cache_hits, 0)
+            self.assertEqual(res2.triage_promoted, 1)
+            self.assertEqual(res2.triage_skipped_cap, 1)
+            self.assertEqual([subj for _s, subj in llm_calls], [
+                "Kannst du dich um die Hecke kümmern?",
+                "Einfach mal Hallo sagen",
+            ])
+            self.assertEqual(len(res2.new_findings), 1)
+            self.assertTrue(res2.new_findings[0].title.startswith("AI Triage Mail: Kannst du dich um die Hecke"))
+            self.assertEqual(res2.new_findings[0].source_key, "gmail:4")
+            self.assertEqual(store.count_triage_cache(), 2)
+            self.assertIn("AI triage:", ctrl.format_scan(res2))
+
+            # Scan 3: id 4 & id 5 come straight from cache (0 LLM calls for them!), id 6 is now evaluated once
+            res3 = ctrl.run_scan(force=True)
+            self.assertEqual(res3.triage_cache_hits, 2)
+            self.assertEqual(res3.triage_calls, 1)
+            self.assertEqual(llm_calls[-1][1], "Wegen dem Zaun")
+            self.assertEqual(store.count_triage_cache(), 3)
+
+            # Scan 4: all 3 ambiguous mails cached -> ZERO LLM calls!
+            calls_before = len(llm_calls)
+            res4 = ctrl.run_scan(force=True)
+            self.assertEqual(len(llm_calls), calls_before)
+            self.assertEqual(res4.triage_calls, 0)
+            self.assertEqual(res4.triage_cache_hits, 3)
+
+            # Auto-resolve works for Stage 2 AI Triage Mail once read!
+            active_mails[0] = []
+            res_auto = ctrl.run_scan(force=True)
+            self.assertEqual(res_auto.resolved_count, 2)  # both Stage 1 (id 1) and Stage 2 (id 4) resolved!
+            self.assertEqual(len(resolved), 1)
+
+            # Fail-open check: transient LLM error on new uncached mail does NOT fail scan and is NOT cached
+            active_mails[0] = [
+                MailEnvelope("7", "Mom <mom@example.org>", "Rufst du kurz durch?", self.now, True, "himalaya", "gmail"),
+            ]
+            fail_next[0] = True
+            res_fail = ctrl.run_scan(force=True)
+            self.assertEqual(res_fail.triage_calls, 1)
+            self.assertTrue(any("TimeoutError" in e for e in res_fail.errors))
+            self.assertIsNone(store.get_triage_cache(triage_cache_key(active_mails[0][0])))
+
+            # Slash & comms_rules tool controls: limit, clear-cache, triage_off / triage_on
+            self.assertIn("8", ctrl.handle_slash("triage limit 8"))
+            self.assertEqual(load_comms_config(cfg_state).mail.max_llm_triage_per_scan, 8)
+            self.assertIn("Cleared `3`", ctrl.handle_slash("triage clear-cache"))
+            self.assertEqual(store.count_triage_cache(), 0)
+
+            handler = build_comms_rules_handler(ctrl)
+            self.assertTrue(json.loads(handler({"action": "triage_off"}))["ok"])
+            self.assertFalse(load_comms_config(cfg_state).mail.llm_triage)
+            self.assertTrue(json.loads(handler({"action": "triage_status"}))["ok"])
+            self.assertTrue(json.loads(handler({"action": "triage_on"}))["ok"])
+            self.assertTrue(load_comms_config(cfg_state).mail.llm_triage)
+            self.assertIn("Stage 2 AI header triage", ctrl.format_status())
+            self.assertIn("ai_header_triage", ctrl.format_doctor())
+            store.close()
 
     def test_v040_contact_warmup_and_comms_rules_natural_language_tool_and_priority(self):
         # 1. Warmup parser reads BOTH read and unread envelopes (only From + Date)

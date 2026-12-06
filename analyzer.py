@@ -163,6 +163,7 @@ class AnalyzeStats:
     filtered_bulk: int = 0
     filtered_no_signal: int = 0
     filtered_accepted_invite: int = 0
+    ambiguous_human_mails: tuple[MailEnvelope, ...] = ()
 
     def format_summary(self) -> str:
         parts: list[str] = []
@@ -175,6 +176,45 @@ class AnalyzeStats:
         if self.filtered_accepted_invite:
             parts.append(f"{self.filtered_accepted_invite} accepted-invite")
         return ", ".join(parts)
+
+
+def make_mail_finding_from_triage(
+    mail: MailEnvelope,
+    *,
+    priority: str = "normal",
+    reason: str = "",
+    suggested_action: str = "",
+    multi_account: bool = False,
+) -> CommsFinding:
+    """Build a consistent :class:`CommsFinding` from a positive Stage 2 AI header triage result.
+
+    Preserves Stage 1 fingerprint and ``source_key`` semantics so dedup and auto-resolve
+    on read/archive work identically.
+    """
+    acct = mail.account_label.strip()
+    acct_tag = f"[{acct}] " if (multi_account and acct) else ""
+    backend_label = f"{mail.source_backend}/{acct}" if (multi_account and acct) else mail.source_backend
+    fp_core = (
+        f"mail:{mail.source_backend}:{acct}:{mail.msg_id or mail.subject.lower()}"
+        if (multi_account and acct)
+        else f"mail:{mail.source_backend}:{mail.msg_id or mail.subject.lower()}"
+    )
+    src_key = f"{acct or 'default'}:{mail.msg_id}" if mail.msg_id else ""
+    clean_reason = " ".join(str(reason or "").split())[:140] or "Likely needs attention."
+    clean_action = (
+        " ".join(str(suggested_action or "").split())[:180]
+        or "Review the email or ask your assistant to summarize or draft a reply."
+    )
+    return CommsFinding(
+        fingerprint=_sha(fp_core),
+        source="mail",
+        title=f"{acct_tag}AI Triage Mail: {mail.subject[:95] or '(No Subject)'}",
+        reason=f"From {_short_sender(mail.sender)} — {clean_reason} (AI header triage via {backend_label}).",
+        suggested_action=clean_action,
+        match_text=f"unread mail {mail.sender} {mail.subject}",
+        source_key=src_key,
+        priority="high" if str(priority or "").strip().lower() == "high" else "normal",
+    )
 
 
 def analyze_comms(
@@ -219,6 +259,7 @@ def analyze_comms_with_stats(
     f_bulk = 0
     f_no_signal = 0
     f_accepted_inv = 0
+    ambiguous_human: list[MailEnvelope] = []
 
     # 1. Cross-source Mail <-> Calendar clash / reschedule detection (highest priority!)
     matched_mail_keys: set[str] = set()
@@ -339,6 +380,8 @@ def analyze_comms_with_stats(
                 continue
             if not (is_tx_urgent or is_actionable or is_human_time):
                 f_no_signal += 1
+                if not is_promo and mail.subject.strip():
+                    ambiguous_human.append(mail)
                 continue
 
         is_invite = bool(_INVITE_MAIL_RE.search(mail.subject))
@@ -382,6 +425,7 @@ def analyze_comms_with_stats(
         filtered_bulk=f_bulk,
         filtered_no_signal=f_no_signal,
         filtered_accepted_invite=f_accepted_inv,
+        ambiguous_human_mails=tuple(ambiguous_human),
     )
 
 

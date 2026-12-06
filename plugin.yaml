@@ -1,15 +1,16 @@
 manifest_version: 2
 name: hermes-lookout-comms
-version: "0.4.1"
+version: "0.5.0"
 label: "Hermes Lookout Mail & Calendar"
 description: >-
   Strictly read-only Email & Calendar companion plugin for Hermes Agent and
   hermes-lookout. Scans unread mail envelopes (himalaya, gog --gmail-no-send,
   or stdlib IMAP PEEK — never marks read or sends), supports near-instant
-  RFC 2177 IMAP IDLE with optional RFC 2971 IMAP ID, read-only contact warmup
-  (/comms warmup), natural-language rule management (comms_rules tool), and
-  upcoming calendar monitoring (Google OAuth Calendar v3 GET, stdlib ICS, or gog).
-  Emits findings & auto-resolves on the Hermes plugin event bus
+  RFC 2177 IMAP IDLE with optional RFC 2971 IMAP ID, optional opt-in Stage 2
+  AI header triage (From + Subject only, cached, default off), read-only contact
+  warmup (/comms warmup), natural-language rule management (comms_rules tool),
+  and upcoming calendar monitoring (Google OAuth Calendar v3 GET, stdlib ICS, or
+  gog). Emits findings & auto-resolves on the Hermes plugin event bus
   (hermes-lookout-comms:finding / :resolve) and starts safely in shadow mode
   with full zero-residue teardown.
 author: "Stefan Maier (Cesarus85)"
@@ -39,7 +40,7 @@ config_schema:
     description: "Background scan cadence in hours (>= 0.25, e.g. 0.5 = 30 min)"
   mail:
     type: object
-    description: "Read-only mail settings (enabled, backend: auto|himalaya|gog|imap, account, accounts, folder, lookback_hours, realtime_idle, vip_senders, ignore_senders)."
+    description: "Read-only mail settings (enabled, backend: auto|himalaya|gog|imap, account, accounts, folder, lookback_hours, realtime_idle, llm_triage [default false], max_llm_triage_per_scan [1..20, default 5], vip_senders, ignore_senders)."
   calendar:
     type: object
     description: "Read-only calendar settings (enabled, backend: auto|google_oauth|ics|gog, google_token_path, calendar_ids, ics_paths, lookahead_hours, min_buffer_minutes)."
