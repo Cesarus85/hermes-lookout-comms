@@ -1,3 +1,5 @@
+![Hermes Lookout Comms](docs/banner.png)
+
 # hermes-lookout-comms
 
 A strictly **read-only Email & Calendar companion plugin** for **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** and **[`hermes-lookout`](https://github.com/Cesarus85/hermes-lookout)** — bundled with the ready-to-install **Hermes Lookout Complete Pack** (`hermes-pack-comms.yaml`).
@@ -20,7 +22,7 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
 
 ---
 
-## 2-Stage Hybrid Detection Architecture (`v0.5.0`)
+## 2-Stage Hybrid Detection Architecture (`v1.0.0`)
 
 `hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters or obvious signals:
 

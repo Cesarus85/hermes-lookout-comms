@@ -609,7 +609,7 @@ class ImapIdleWatcher:
             _close_imap_safely(conn)
 
 
-def _send_imap_id_safe(conn: Any, *, version: str = "0.6.1") -> bool:
+def _send_imap_id_safe(conn: Any, *, version: str = "1.0.0") -> bool:
     """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open)."""
     if not (hasattr(conn, "_new_tag") and hasattr(conn, "send") and hasattr(conn, "readline")):
         return False
