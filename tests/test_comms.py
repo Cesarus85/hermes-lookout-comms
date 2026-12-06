@@ -211,7 +211,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                     }
                 ]
             }).encode("utf-8")
-            return SimpleNamespace(status_code=200, headers={}, content=body)
+            return SimpleNamespace(status=200, headers={}, body=body)
 
         cfg = CalendarConfig(backend="google_oauth", lookahead_hours=48)
         events, err = read_calendar_google_oauth(cfg, now_dt=self.now, request_fn=_fake_provider_request)
@@ -552,7 +552,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                         {"id": "family123@group.calendar.google.com", "summary": "Family Calendar", "accessRole": "writer"},
                     ]
                 }).encode("utf-8")
-                return SimpleNamespace(status_code=200, headers={}, content=body)
+                return SimpleNamespace(status=200, headers={}, body=body)
 
             cals, err = list_google_calendars(
                 CalendarConfig(backend="google_oauth"),

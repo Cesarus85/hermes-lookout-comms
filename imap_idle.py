@@ -205,14 +205,17 @@ def _wait_for_readable(conn: Any, sock: Any, timeout: float) -> bool:
     3. OpenSSL ``SSLSocket.pending()`` (decrypted TLS bytes waiting in OpenSSL buffer)
     4. Kernel readability via ``select.select([sock], [], [], timeout)``
     """
-    readbuf = getattr(conn, "_readbuf", None)
+    has_readbuf = hasattr(conn, "_readbuf")
+    readbuf = getattr(conn, "_readbuf", None) if has_readbuf else None
     if isinstance(readbuf, list) and any(bool(chunk) for chunk in readbuf):
         return True
 
     if sock is None:
         return True
 
-    rfile = getattr(conn, "file", None) or getattr(conn, "_rfile", None)
+    # Python 3.14+ imaplib uses ``_readbuf`` and emits RuntimeWarning if ``conn.file`` is accessed.
+    # Only touch ``conn.file`` / mock ``conn._rfile`` when ``_readbuf`` is absent (Python 3.11-3.13 / mocks).
+    rfile = None if has_readbuf else (getattr(conn, "file", None) or getattr(conn, "_rfile", None))
     if rfile is not None and hasattr(rfile, "peek"):
         prev_timeout = sock.gettimeout() if hasattr(sock, "gettimeout") else None
         try:
@@ -606,7 +609,7 @@ class ImapIdleWatcher:
             _close_imap_safely(conn)
 
 
-def _send_imap_id_safe(conn: Any, *, version: str = "0.6.0") -> bool:
+def _send_imap_id_safe(conn: Any, *, version: str = "0.6.1") -> bool:
     """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open)."""
     if not (hasattr(conn, "_new_tag") and hasattr(conn, "send") and hasattr(conn, "readline")):
         return False

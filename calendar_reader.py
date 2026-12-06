@@ -85,8 +85,13 @@ def _google_calendar_get(
             return None, f"Google Calendar OAuth unavailable in this context ({exc})", True
         return None, f"Google Calendar GET failed: {str(exc)[:160]}", False
 
-    status = int(getattr(resp, "status_code", 200))
-    raw_content = getattr(resp, "content", b"")
+    raw_status = getattr(resp, "status", None)
+    if raw_status is None:
+        raw_status = getattr(resp, "status_code", 200)
+    status = int(raw_status)
+    raw_content = getattr(resp, "body", None)
+    if raw_content is None:
+        raw_content = getattr(resp, "content", b"")
     if isinstance(raw_content, (bytes, bytearray)):
         text = bytes(raw_content).decode("utf-8", errors="replace")
     else:
