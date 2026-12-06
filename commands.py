@@ -89,7 +89,7 @@ class CommsController:
 
         events, cal_backend, cal_err = self._calendar_reader(cfg.calendar, now_dt=now_dt)
         if cal_err:
-            errors.append(f"Kalender: {cal_err}")
+            errors.append(f"Calendar: {cal_err}")
 
         accounts = cfg.mail.effective_accounts()
         multi_account = len(accounts) > 1
@@ -237,14 +237,14 @@ class CommsController:
             return self._switch_mode(sub)
         if sub == "mode":
             if len(tokens) < 2:
-                return f"Aktueller Modus: `{self._get_config().mode}` (erlaubt: `off | shadow | active`)"
+                return f"Current mode: `{self._get_config().mode}` (allowed: `off | shadow | active`)"
             return self._switch_mode(tokens[1].lower())
         if sub == "scan":
             return self.format_scan(self.run_scan(force=True))
         if sub == "inbox":
             if len(tokens) >= 2 and tokens[1].lower() == "clear":
                 count = self._store.clear_findings()
-                return f"{count} gespeicherte(r) Mail-/Kalender-Eintrag/Einträge geleert."
+                return f"Cleared {count} recorded mail/calendar finding(s)."
             return self.format_inbox()
         if sub == "mail":
             return self._handle_mail(tokens[1:])
@@ -258,16 +258,16 @@ class CommsController:
             return self._handle_calendar(tokens[1:])
         if sub == "interval":
             if len(tokens) < 2:
-                return f"Aktuelles Scan-Intervall: `{self._get_config().interval_hours}h` (z. B. `/comms interval 0.5`)."
+                return f"Current fallback scan interval: `{self._get_config().interval_hours}h` (e.g. `/comms interval 0.5`)."
             try:
                 hours = float(tokens[1].replace(",", "."))
             except ValueError:
-                return "Bitte gib Stunden als Zahl an (z. B. `/comms interval 0.5` für 30 Min.)."
+                return "Please provide hours as a number (e.g. `/comms interval 0.5` for 30 min)."
             if hours < 0.25 or hours > 168.0:
-                return "Erlaubter Bereich: `0.25` (15 Min.) bis `168` Stunden."
+                return "Allowed range: `0.25` (15 min) to `168` hours."
             self._set_config("interval_hours", hours)
             mins = int(round(hours * 60))
-            return f"Scan-Intervall gesetzt auf **`{hours}h`** ({mins} Min.)."
+            return f"Scan interval set to **`{hours}h`** ({mins} min)."
         if sub == "doctor":
             return self.format_doctor()
         return self._format_help()
@@ -284,20 +284,20 @@ class CommsController:
         is_vip = kind == "vip"
         config_key = "mail.vip_senders" if is_vip else "mail.ignore_senders"
         current = list(cfg.vip_senders if is_vip else cfg.ignore_senders)
-        label = "VIP-Absender" if is_vip else "Ignorierte Absender"
+        label = "VIP Senders" if is_vip else "Ignored Senders"
         hint = (
-            "kommen immer durch (auch ohne Betreff-Keywords)"
+            "always pass through even without subject keywords"
             if is_vip
-            else "werden komplett ausgeblendet (auch bei dringenden Betreffs)"
+            else "are always dropped even with urgent subjects"
         )
 
         if not args or args[0].lower() == "list":
             if not current:
                 return (
-                    f"Keine {label} konfiguriert ({hint}).\n"
-                    f"Nutzung: `/comms {kind} [list | add <adresse/domain> | remove <adresse/domain> | clear]`"
+                    f"No {label} configured (entries {hint}).\n"
+                    f"Usage: `/comms {kind} [list | add <address/domain> | remove <address/domain> | clear]`"
                 )
-            lines = [f"**{label} ({len(current)}):** *(Einträge {hint})*"]
+            lines = [f"**{label} ({len(current)}):** *(entries {hint})*"]
             for entry in current:
                 lines.append(f"- `{entry}`")
             return "\n".join(lines)
@@ -305,48 +305,48 @@ class CommsController:
         action = args[0].lower()
         if action == "clear":
             self._set_config(config_key, [])
-            return f"Alle {label} wurden geleert."
+            return f"Cleared all {label}."
         if action == "add" and len(args) >= 2:
             pattern = " ".join(args[1:]).strip().lower()
             if not pattern:
-                return f"Nutzung: `/comms {kind} add <adresse/domain>`"
+                return f"Usage: `/comms {kind} add <address/domain>`"
             if pattern not in current:
                 current.append(pattern)
                 self._set_config(config_key, current)
-            return f"`{pattern}` zu **{label}** hinzugefügt (aktiv: `{len(current)}`)."
+            return f"Added `{pattern}` to **{label}** (active: `{len(current)}`)."
         if action == "remove" and len(args) >= 2:
             pattern = " ".join(args[1:]).strip().lower()
             if pattern not in current:
-                return f"`{pattern}` war nicht in {label}."
+                return f"`{pattern}` was not in {label}."
             updated = [x for x in current if x != pattern]
             self._set_config(config_key, updated)
-            return f"`{pattern}` aus **{label}** entfernt."
-        return f"Nutzung: `/comms {kind} [list | add <adresse/domain> | remove <adresse/domain> | clear]`"
+            return f"Removed `{pattern}` from **{label}**."
+        return f"Usage: `/comms {kind} [list | add <address/domain> | remove <address/domain> | clear]`"
 
     def _handle_mail(self, args: list[str]) -> str:
         cfg = self._get_config().mail
         if not args:
             accts = ", ".join(a or "default" for a in cfg.effective_accounts())
             return (
-                f"Read-Only E-Mail-Scan: `{'an' if cfg.enabled else 'aus'}` "
-                f"(Backend=`{cfg.backend}`, Accounts=`{accts}`).\n"
-                "Nutzung: `/comms mail <on|off|account <name>|accounts [list|add <name>|remove <name>|clear]>`"
+                f"Read-only email scan: `{'on' if cfg.enabled else 'off'}` "
+                f"(backend=`{cfg.backend}`, accounts=`{accts}`).\n"
+                "Usage: `/comms mail <on|off|account <name>|accounts [list|add <name>|remove <name>|clear]>`"
             )
         action = args[0].lower()
         if action in {"on", "off"}:
             val = action == "on"
             self._set_config("mail.enabled", val)
             self._trigger_realtime_sync()
-            return f"Read-Only E-Mail-Scan ist jetzt **`{'an' if val else 'aus'}`**."
+            return f"Read-only email scan is now **`{'on' if val else 'off'}`**."
         if action == "account" and len(args) >= 2:
             acct = args[1].strip()
             self._set_config("mail.accounts", [])
             self._set_config("mail.account", "" if acct.lower() == "default" else acct)
             self._trigger_realtime_sync()
-            return f"E-Mail-Account gesetzt auf **`{acct}`**."
+            return f"Email account set to **`{acct}`**."
         if action == "accounts":
             return self._handle_mail_accounts(args[1:])
-        return "Nutzung: `/comms mail <on|off|account <name>|accounts [list|add <name>|remove <name>|clear]>`"
+        return "Usage: `/comms mail <on|off|account <name>|accounts [list|add <name>|remove <name>|clear]>`"
 
     def _handle_mail_accounts(self, args: list[str]) -> str:
         cfg = self._get_config().mail
@@ -354,19 +354,19 @@ class CommsController:
         if not args or args[0].lower() == "list":
             shown = effective if effective else ["default"]
             return (
-                f"**Aktive E-Mail-Accounts ({len(shown)}):** `{', '.join(shown)}`\n"
-                "Nutzung: `/comms mail accounts [list | add <name> | remove <name> | clear]`"
+                f"**Active Email Accounts ({len(shown)}):** `{', '.join(shown)}`\n"
+                "Usage: `/comms mail accounts [list | add <name> | remove <name> | clear]`"
             )
         sub = args[0].lower()
         if sub == "clear":
             self._set_config("mail.accounts", [])
             self._trigger_realtime_sync()
             fallback = cfg.account or "default"
-            return f"Multi-Account-Liste geleert (aktiv bleibt Einzel-Account `{fallback}`)."
+            return f"Cleared multi-account list (single account `{fallback}` remains active)."
         if sub == "add" and len(args) >= 2:
             name = args[1].strip()
             if not name:
-                return "Nutzung: `/comms mail accounts add <name>`"
+                return "Usage: `/comms mail accounts add <name>`"
             updated = list(effective)
             if name not in updated:
                 updated.append(name)
@@ -376,11 +376,11 @@ class CommsController:
             else:
                 self._set_config("mail.accounts", updated)
             self._trigger_realtime_sync()
-            return f"E-Mail-Account **`{name}`** hinzugefügt (aktiv: `{', '.join(updated)}`)."
+            return f"Added email account **`{name}`** (active: `{', '.join(updated)}`)."
         if sub == "remove" and len(args) >= 2:
             name = args[1].strip()
             if name not in effective:
-                return f"Account `{name}` war nicht in der aktiven Account-Liste."
+                return f"Account `{name}` was not in the active account list."
             updated = [a for a in effective if a != name]
             if len(updated) >= 2:
                 self._set_config("mail.accounts", updated)
@@ -392,135 +392,135 @@ class CommsController:
                 self._set_config("mail.account", "")
             self._trigger_realtime_sync()
             shown = ", ".join(updated) if updated else "default"
-            return f"E-Mail-Account **`{name}`** entfernt (aktiv: `{shown}`)."
-        return "Nutzung: `/comms mail accounts [list | add <name> | remove <name> | clear]`"
+            return f"Removed email account **`{name}`** (active: `{shown}`)."
+        return "Usage: `/comms mail accounts [list | add <name> | remove <name> | clear]`"
 
     def _handle_calendar(self, args: list[str]) -> str:
         cfg = self._get_config().calendar
         if not args or args[0].lower() == "list":
             lines = [
-                f"**Kalender (read-only: `{'an' if cfg.enabled else 'aus'}`, Backend=`{cfg.backend}`):**",
+                f"**Calendars (read-only: `{'on' if cfg.enabled else 'off'}`, backend=`{cfg.backend}`):**",
                 *[f"- `{cid}`" for cid in (cfg.calendar_ids or ("primary",))],
-                "Nutzung: `/comms calendar <on|off|list|add <id>|remove <id>|discover>`",
+                "Usage: `/comms calendar <on|off|list|add <id>|remove <id>|discover>`",
             ]
             return "\n".join(lines)
         action = args[0].lower()
         if action in {"on", "off"}:
             val = action == "on"
             self._set_config("calendar.enabled", val)
-            return f"Read-Only Kalender-Scan ist jetzt **`{'an' if val else 'aus'}`**."
+            return f"Read-only calendar scan is now **`{'on' if val else 'off'}`**."
         if action == "add" and len(args) >= 2:
             cid = args[1].strip()
             if not cid:
-                return "Nutzung: `/comms calendar add <calendar_id>`"
+                return "Usage: `/comms calendar add <calendar_id>`"
             current = list(cfg.calendar_ids or ("primary",))
             if cid not in current:
                 current.append(cid)
                 self._set_config("calendar.calendar_ids", current)
-            return f"Kalender **`{cid}`** hinzugefügt (aktiv: `{', '.join(current)}`)."
+            return f"Added calendar **`{cid}`** (active: `{', '.join(current)}`)."
         if action == "remove" and len(args) >= 2:
             cid = args[1].strip()
             current = list(cfg.calendar_ids or ("primary",))
             if cid not in current:
-                return f"Kalender `{cid}` war nicht in der Liste."
+                return f"Calendar `{cid}` was not in the active list."
             updated = [x for x in current if x != cid] or ["primary"]
             self._set_config("calendar.calendar_ids", updated)
-            return f"Kalender **`{cid}`** entfernt (aktiv: `{', '.join(updated)}`)."
+            return f"Removed calendar **`{cid}`** (active: `{', '.join(updated)}`)."
         if action == "discover":
             cals, err = self._calendar_lister(cfg, now_dt=self._now_provider())
             if err:
-                return f"Kalender-Suche nicht möglich: {err}"
+                return f"Calendar discovery failed: {err}"
             if not cals:
-                return "Keine lesbaren Google-Kalender gefunden."
+                return "No readable Google Calendars found."
             active_set = set(cfg.calendar_ids)
-            lines = [f"**Verfügbare Google-Kalender ({len(cals)}, streng read-only):**"]
+            lines = [f"**Available Google Calendars ({len(cals)}, strictly read-only):**"]
             for c in cals:
                 is_active = c["id"] in active_set or (c["primary"] == "true" and "primary" in active_set)
-                badge = " *(aktiv)*" if is_active else ""
+                badge = " *(active)*" if is_active else ""
                 lines.append(f"- **{c['summary']}**{badge} — ID: `{c['id']}`")
-            lines.append("Hinzufügen per: `/comms calendar add <ID>`")
+            lines.append("Add via: `/comms calendar add <ID>`")
             return "\n".join(lines)
-        return "Nutzung: `/comms calendar <on|off|list|add <id>|remove <id>|discover>`"
+        return "Usage: `/comms calendar <on|off|list|add <id>|remove <id>|discover>`"
 
     def _handle_realtime(self, args: list[str]) -> str:
         cfg = self._get_config()
         if not args or args[0].lower() == "status":
-            return f"Echtzeit-Mail (`IMAP IDLE`, EXAMINE read-only): {self._format_realtime_summary(cfg)}"
+            return f"Realtime email (`IMAP IDLE`, EXAMINE read-only): {self._format_realtime_summary(cfg)}"
         action = args[0].lower()
         if action not in {"on", "off"}:
-            return "Nutzung: `/comms realtime on | off | status`"
+            return "Usage: `/comms realtime on | off | status`"
         enabled = action == "on"
         self._set_config("mail.realtime_idle", enabled)
         self._trigger_realtime_sync()
         if enabled:
             return (
-                "Echtzeit-Überwachung (**`IMAP IDLE`**, streng read-only via `EXAMINE INBOX`) ist jetzt **`an`**.\n"
-                "Neue Mails werden innerhalb weniger Sekunden erkannt (0 LLM-Tokens im Ruhezustand; "
-                "der reguläre Intervall-Scan läuft weiter als Fallback für Kalender & Reconnects)."
+                "Realtime email watching (**`IMAP IDLE`**, strictly read-only via `EXAMINE INBOX`) is now **`on`**.\n"
+                "New emails are detected within seconds (0 LLM tokens while idle; "
+                "the periodic interval scan continues as a fallback for calendar & reconnects)."
             )
-        return "Echtzeit-Überwachung (`IMAP IDLE`) ist jetzt **`aus`** (regulärer Intervall-Scan läuft weiter)."
+        return "Realtime email watching (`IMAP IDLE`) is now **`off`** (periodic interval scan continues)."
 
     def _format_realtime_summary(self, cfg: CommsConfig) -> str:
         if not cfg.mail.realtime_idle:
-            return "`aus`"
+            return "`off`"
         snaps = self._idle_snapshots_provider() if self._idle_snapshots_provider else None
         if snaps and len(snaps) > 1:
             parts: list[str] = []
             for acct, snap in snaps.items():
                 label = acct or "default"
                 if snap.connected:
-                    parts.append(f"{label}: verbunden (`{snap.host}`, Events={snap.events_seen})")
+                    parts.append(f"{label}: connected (`{snap.host}`, events={snap.events_seen})")
                 elif snap.running:
                     err = f" ({snap.last_error[:60]})" if snap.last_error else ""
-                    parts.append(f"{label}: verbindet…{err}")
+                    parts.append(f"{label}: connecting…{err}")
                 else:
-                    parts.append(f"{label}: inaktiv")
-            return "`an` (" + "; ".join(parts) + ")"
+                    parts.append(f"{label}: inactive")
+            return "`on` (" + "; ".join(parts) + ")"
         snap = self._idle_snapshot_provider() if self._idle_snapshot_provider else None
         if snap is None:
-            return "`an` (konfiguriert)"
+            return "`on` (configured)"
         if snap.connected:
-            return f"`an` (verbunden: `{snap.host}` via `{snap.source}`, Events: `{snap.events_seen}`)"
+            return f"`on` (connected: `{snap.host}` via `{snap.source}`, events: `{snap.events_seen}`)"
         if snap.running:
-            err = f", Hinweis: {snap.last_error[:90]}" if snap.last_error else ""
-            return f"`an` (verbindet…{err})"
-        return "`an` (wartet auf Modus `shadow`/`active`)"
+            err = f", note: {snap.last_error[:90]}" if snap.last_error else ""
+            return f"`on` (connecting…{err})"
+        return "`on` (waiting for `shadow`/`active` mode)"
 
     def _switch_mode(self, new_mode: str) -> str:
         if new_mode not in VALID_MODES:
-            return f"Unbekannter Modus `{new_mode}`. Erlaubt: `off`, `shadow`, `active`."
+            return f"Unknown mode `{new_mode}`. Allowed: `off`, `shadow`, `active`."
         self._set_config("mode", new_mode)
         self._trigger_realtime_sync()
         if new_mode == "active":
-            bridge = "verbunden mit `hermes-proactive`" if self._has_proactive_core() else "standalone (`/comms inbox`)"
-            return f"hermes-proactive-comms ist jetzt **`active`** ({bridge})."
-        return f"hermes-proactive-comms Modus gesetzt auf: **`{new_mode}`**."
+            bridge = "connected to `hermes-proactive`" if self._has_proactive_core() else "standalone (`/comms inbox`)"
+            return f"hermes-proactive-comms is now **`active`** ({bridge})."
+        return f"hermes-proactive-comms mode set to: **`{new_mode}`**."
 
     def format_status(self) -> str:
         cfg = self._get_config()
-        bridge = "aktiv (`hermes-proactive` geladen)" if self._has_proactive_core() else "standalone"
+        bridge = "active (`hermes-proactive` loaded)" if self._has_proactive_core() else "standalone"
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         cal_ids = ", ".join(cfg.calendar.calendar_ids)
         return "\n".join([
-            f"**hermes-proactive-comms** (Profil `{self._profile_name_provider()}`)",
-            f"- Modus: `{cfg.mode}` | Event-Bridge: {bridge}",
-            f"- E-Mail (read-only): `{'an' if cfg.mail.enabled else 'aus'}` (Backend={cfg.mail.backend}, Accounts={accts}, VIP={len(cfg.mail.vip_senders)}, Ignore={len(cfg.mail.ignore_senders)})",
-            f"- Echtzeit-Mail (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
-            f"- Kalender (read-only): `{'an' if cfg.calendar.enabled else 'aus'}` (Backend={cfg.calendar.backend}, Kalender=[{cal_ids}], Lookahead={cfg.calendar.lookahead_hours}h)",
-            f"- Gespeicherte Funde: `{self._store.count_findings()}` | Fallback-Intervall: `{cfg.interval_hours}h`",
+            f"**hermes-proactive-comms** (profile `{self._profile_name_provider()}`)",
+            f"- Mode: `{cfg.mode}` | Event bridge: {bridge}",
+            f"- Email (read-only): `{'on' if cfg.mail.enabled else 'off'}` (backend={cfg.mail.backend}, accounts={accts}, vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)})",
+            f"- Realtime email (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
+            f"- Calendar (read-only): `{'on' if cfg.calendar.enabled else 'off'}` (backend={cfg.calendar.backend}, calendars=[{cal_ids}], lookahead={cfg.calendar.lookahead_hours}h)",
+            f"- Recorded findings: `{self._store.count_findings()}` | Fallback interval: `{cfg.interval_hours}h`",
         ])
 
     def format_scan(self, res: CommsScanResult) -> str:
-        resolved_part = f" | Auto-erledigt: `{res.resolved_count}`" if res.resolved_count else ""
+        resolved_part = f" | Auto-resolved: `{res.resolved_count}`" if res.resolved_count else ""
         lines = [
-            "**Read-Only Mail & Kalender Scan abgeschlossen**",
-            f"- E-Mail: `{res.mail_count}` ungelesene geprüft (`{res.mail_backend}`) | "
-            f"Kalender: `{res.calendar_count}` Termine geprüft (`{res.calendar_backend}`)",
-            f"- Neue Funde: `{len(res.new_findings)}` | An `hermes-proactive` gemeldet: `{res.emitted_count}` "
-            f"| Duplikate übersprungen: `{res.skipped_duplicates}`{resolved_part}",
+            "**Read-Only Mail & Calendar Scan complete**",
+            f"- Email: checked `{res.mail_count}` unread (`{res.mail_backend}`) | "
+            f"Calendar: checked `{res.calendar_count}` events (`{res.calendar_backend}`)",
+            f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-proactive`: `{res.emitted_count}` "
+            f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}",
         ]
         if res.errors:
-            lines.append("- Hinweise: " + " | ".join(res.errors))
+            lines.append("- Notes: " + " | ".join(res.errors))
         for f in res.new_findings:
             lines.append(f"- [{f.source}] **{f.title}** — {f.reason}")
         return "\n".join(lines)
@@ -528,17 +528,17 @@ class CommsController:
     def format_inbox(self) -> str:
         rows = self._store.list_findings(limit=20)
         if not rows:
-            return "Noch keine Mail-/Kalender-Funde gespeichert. Starte einen Read-Only-Scan mit `/comms scan`."
-        lines = [f"**Mail & Kalender Funde ({len(rows)}):**"]
+            return "No mail/calendar findings recorded yet. Run `/comms scan` to start a read-only scan."
+        lines = [f"**Mail & Calendar Findings ({len(rows)}):**"]
         for r in rows:
             ts = format_timestamp(int(r["created_at"]))
             if r.get("resolved_at"):
-                sent_tag = " ✓ erledigt"
+                sent_tag = " ✓ resolved"
             elif r["emitted"]:
-                sent_tag = " → an /proact übergeben"
+                sent_tag = " → sent to /proact"
             else:
-                sent_tag = " (nur lokal/shadow)"
-            lines.append(f"- `#{r['id']}` [{r['source']}, {ts}]{sent_tag} **{r['title']}**\n  *Warum:* {r['reason']}")
+                sent_tag = " (local/shadow only)"
+            lines.append(f"- `#{r['id']}` [{r['source']}, {ts}]{sent_tag} **{r['title']}**\n  *Why:* {r['reason']}")
         return "\n".join(lines)
 
     def format_doctor(self) -> str:
@@ -550,7 +550,7 @@ class CommsController:
         has_google_oauth = resolve_google_token_path(cfg.calendar) is not None
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         return "\n".join([
-            f"hermes-proactive-comms doctor (Profil: {self._profile_name_provider()})",
+            f"hermes-proactive-comms doctor (profile: {self._profile_name_provider()})",
             f"  mode:                  {cfg.mode}",
             f"  data_dir:              {self._store.data_dir} (isolated plugin-data)",
             f"  proactive_core_bridge: {'connected' if self._has_proactive_core() else 'standalone (hermes-proactive not loaded)'}",
@@ -563,33 +563,33 @@ class CommsController:
 
     def run_teardown(self, *, purge: bool = False) -> str:
         self._store.close()
-        lines = [f"Teardown hermes-proactive-comms für Profil `{self._profile_name_provider()}`:"]
+        lines = [f"Teardown hermes-proactive-comms for profile `{self._profile_name_provider()}`:"]
         if purge:
             removed = self._store.purge_data_dir()
             lines.append(
-                "- Isoliertes Datenverzeichnis `plugin-data/hermes-proactive-comms/` vollständig gelöscht."
+                "- Isolated data directory `plugin-data/hermes-proactive-comms/` deleted completely."
                 if removed
-                else "- Datenverzeichnis war bereits nicht vorhanden."
+                else "- Data directory was already absent."
             )
         else:
-            lines.append("- Datenverzeichnis belassen (nutze `--purge` zum restlosen Löschen).")
-        lines.append("- Danach bei Bedarf: `hermes plugins remove hermes-proactive-comms`")
+            lines.append("- Data directory kept (pass `--purge` to delete it completely).")
+        lines.append("- Next step if desired: `hermes plugins remove hermes-proactive-comms`")
         return "\n".join(lines)
 
     def _format_help(self) -> str:
         return "\n".join([
-            "**`/comms` Befehle (Read-Only Mail & Kalender):**",
-            "- `/comms status` — Status, Backends, Accounts & Filter",
-            "- `/comms mode <off|shadow|active>` — Modus umschalten (`active` leitet Funde an `hermes-proactive` weiter)",
-            "- `/comms scan` — Read-Only Scan sofort ausführen",
-            "- `/comms inbox [clear]` — letzte Funde anzeigen oder leeren",
-            "- `/comms vip [list|add <addr>|remove <addr>|clear]` — VIP-Absender (kommen immer durch)",
-            "- `/comms ignore [list|add <addr>|remove <addr>|clear]` — Ignorierte Absender (immer ausblenden)",
-            "- `/comms mail <on|off|account <name>|accounts [list|add|remove|clear]>` — E-Mail-Konten steuern",
-            "- `/comms calendar <on|off|list|add <id>|remove <id>|discover>` — Kalender verwalten & entdecken",
-            "- `/comms realtime <on|off|status>` — Echtzeit-Mail via `IMAP IDLE` (`EXAMINE INBOX`, read-only)",
-            "- `/comms interval <stunden>` — Scan-Intervall setzen (z. B. `0.5` = 30 Min.)",
-            "- `/comms doctor` — Backend- & Rechte-Diagnose",
+            "**`/comms` Commands (Read-Only Mail & Calendar):**",
+            "- `/comms status` — status, backends, accounts, filters & IMAP IDLE",
+            "- `/comms mode <off|shadow|active>` — switch mode (`active` forwards findings to `hermes-proactive`)",
+            "- `/comms scan` — run a read-only scan immediately",
+            "- `/comms inbox [clear]` — view or clear recorded findings",
+            "- `/comms vip [list|add <addr>|remove <addr>|clear]` — VIP senders (always pass through)",
+            "- `/comms ignore [list|add <addr>|remove <addr>|clear]` — ignored senders (always dropped)",
+            "- `/comms mail <on|off|account <name>|accounts [list|add|remove|clear]>` — manage email accounts",
+            "- `/comms calendar <on|off|list|add <id>|remove <id>|discover>` — manage & discover calendars",
+            "- `/comms realtime <on|off|status>` — realtime email via `IMAP IDLE` (`EXAMINE INBOX`, read-only)",
+            "- `/comms interval <hours>` — set fallback scan interval (e.g. `0.5` = 30 min)",
+            "- `/comms doctor` — inspect detected backends & read-only guarantees",
         ])
 
     # ── CLI subcommand (hermes comms ...) ─────────────────────────────────

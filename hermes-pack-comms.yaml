@@ -6,9 +6,9 @@ name: hermes-proactivity-comms-pack
 version: "0.4.1"
 author: "Stefan Maier (Cesarus85)"
 description: >-
-  Komplett-Paket: Spurlos an- und abschaltbare Proaktivität (hermes-proactive)
-  plus streng read-only E-Mail- & Kalender-Scanner (hermes-proactive-comms).
-  Beide Plugins starten sicher im Shadow-Mode.
+  Complete bundle: cleanly toggleable zero-residue proactivity (hermes-proactive)
+  plus strictly read-only Email & Calendar monitoring with realtime IMAP IDLE
+  (hermes-proactive-comms). Both plugins start safely in shadow mode.
 plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
     ref: "5ff5be1b77585f0becfa244ae757617899023340"

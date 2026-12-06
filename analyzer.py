@@ -36,7 +36,7 @@ _TRANSACTIONAL_URGENT_RE = re.compile(
 # General actionable mail signals for human senders.
 _ACTIONABLE_MAIL_RE = re.compile(
     r"\b(?:frist|deadline|dringend|urgent|bitte\s+um|rückmeldung|rückruf|antwort|"
-    r"termin|treffen|meeting|einladung|vertrag|kündigung|angebot|freigabe|bestätigung|"
+    r"termin|treffen|meeting|einladung|invitation|vertrag|kündigung|angebot|freigabe|bestätigung|"
     r"invoice|payment|action\s+required|please\s+confirm|follow-?up|appointment)\b",
     re.IGNORECASE,
 )
@@ -55,7 +55,7 @@ _IMPORTANT_EVENT_RE = re.compile(
 
 _APPOINTMENT_MAIL_RE = re.compile(
     r"\b(?:termin|terminbestätigung|terminänderung|zahnarzt|arzt|friseur|meeting|"
-    r"treffen|einladung|appointment|flug|flight|buchung|booking|werkstatt|tüv|elternabend)\b",
+    r"treffen|einladung|invitation|appointment|flug|flight|buchung|booking|werkstatt|tüv|elternabend)\b",
     re.IGNORECASE,
 )
 
@@ -166,18 +166,18 @@ def analyze_comms(
             ev_tokens = _topic_tokens(f"{ev.title} {ev.location}")
             shared = mail_tokens & ev_tokens
             if len(shared) >= 1 and any(len(t) >= 4 for t in shared):
-                when_str = ev.start.astimezone(now.tzinfo).strftime("%d.%m. %H:%M")
+                when_str = ev.start.astimezone(now.tzinfo).strftime("%Y-%m-%d %H:%M")
                 fp_prefix = f"mail_cal:{acct}:" if (multi_account and acct) else "mail_cal:"
                 fp = _sha(f"{fp_prefix}{mail.msg_id or mail.subject}:{ev.event_id or ev.title}")
                 findings.append(CommsFinding(
                     fingerprint=fp,
                     source="mail_calendar",
-                    title=f"{acct_tag}Mail ↔ Kalender Abgleich: {ev.title[:50]}",
+                    title=f"{acct_tag}Mail ↔ Calendar Check: {ev.title[:50]}",
                     reason=(
-                        f"Ungelesene Mail „{mail.subject[:95]}“ (von {_short_sender(mail.sender)}) "
-                        f"deutet auf Änderung/Absage zu deinem Termin „{ev.title}“ ({when_str}) hin."
+                        f"Unread email \"{mail.subject[:95]}\" (from {_short_sender(mail.sender)}) "
+                        f"suggests a change or cancellation to your event \"{ev.title}\" ({when_str})."
                     ),
-                    suggested_action="Prüfe die Mail und aktualisiere ggf. deinen Kalender-Termin.",
+                    suggested_action="Review the email and update your calendar event if needed.",
                     match_text=f"mail calendar clash {ev.title} {mail.subject}",
                     source_key=src_key,
                     expires_at=int(ev.end.timestamp()),
@@ -195,16 +195,16 @@ def analyze_comms(
             continue
         gap = b.start - a.end
         if gap < min_buf:
-            t_a = a.start.astimezone(now.tzinfo).strftime("%d.%m. %H:%M")
+            t_a = a.start.astimezone(now.tzinfo).strftime("%Y-%m-%d %H:%M")
             t_b = b.start.astimezone(now.tzinfo).strftime("%H:%M")
             if gap < timedelta(0):
                 overlap_m = int((-gap).total_seconds() // 60)
-                why = f"„{a.title}“ ({t_a}) und „{b.title}“ ({t_b}) überschneiden sich um {overlap_m} Min."
-                label = "Termin-Überschneidung"
+                why = f"\"{a.title}\" ({t_a}) and \"{b.title}\" ({t_b}) overlap by {overlap_m} min."
+                label = "Schedule Overlap"
             else:
                 gap_m = int(gap.total_seconds() // 60)
-                why = f"Zwischen „{a.title}“ ({t_a}) und „{b.title}“ ({t_b}) liegen nur {gap_m} Min. Puffer."
-                label = "Knapper Termin-Puffer"
+                why = f"Only {gap_m} min buffer between \"{a.title}\" ({t_a}) and \"{b.title}\" ({t_b})."
+                label = "Tight Schedule Buffer"
             pair_key = "|".join(sorted([a.event_id or a.title, b.event_id or b.title]))
             fp = _sha(f"cal_clash:{pair_key}:{a.start.date().isoformat()}")
             findings.append(CommsFinding(
@@ -212,7 +212,7 @@ def analyze_comms(
                 source="calendar",
                 title=f"{label}: {a.title[:35]} & {b.title[:35]}",
                 reason=why,
-                suggested_action="Prüfe Fahrzeit/Puffer oder verschiebe einen der beiden Termine.",
+                suggested_action="Check travel time/buffer or reschedule one of the events.",
                 match_text=f"calendar clash {a.title} {b.title}",
                 expires_at=int(max(a.end, b.end).timestamp()),
             ))
@@ -224,15 +224,15 @@ def analyze_comms(
             continue
         if not (_IMPORTANT_EVENT_RE.search(ev.title) or ev.location):
             continue
-        when_str = ev.start.astimezone(now.tzinfo).strftime("%d.%m. %H:%M")
+        when_str = ev.start.astimezone(now.tzinfo).strftime("%Y-%m-%d %H:%M")
         loc_part = f" ({ev.location[:45]})" if ev.location else ""
         fp = _sha(f"cal_imp:{ev.event_id or ev.title}:{ev.start.date().isoformat()}")
         findings.append(CommsFinding(
             fingerprint=fp,
             source="calendar",
-            title=f"Wichtiger Termin bald: {ev.title[:55]}",
-            reason=f"Steht an am {when_str}{loc_part}.",
-            suggested_action="Soll ich dir rechtzeitig vor Aufbruch eine Erinnerung oder Checkliste setzen?",
+            title=f"Upcoming Event Soon: {ev.title[:55]}",
+            reason=f"Scheduled for {when_str}{loc_part}.",
+            suggested_action="Would you like a pre-departure reminder or checklist?",
             match_text=f"upcoming event {ev.title} {ev.location}",
             expires_at=int(ev.end.timestamp()),
         ))
@@ -267,16 +267,16 @@ def analyze_comms(
 
         is_appointment = bool(_APPOINTMENT_MAIL_RE.search(mail.subject))
         if cal_match is not None:
-            action = "Steht bereits im Kalender — ggf. nur noch zusagen oder prüfen."
+            action = "Already on your calendar — just review or RSVP if needed."
         elif is_appointment:
-            action = "Zuerst im Kalender prüfen/eintragen (und bei Bedarf Erinnerung oder Notiz im Family Brain ergänzen)."
+            action = "Check or add to your Calendar first (and optionally add a reminder or task note)."
         else:
-            action = "Im Chat zusammenfassen lassen, beantworten oder eine Nachfass-Erinnerung anlegen."
+            action = "Ask your assistant to summarize, draft a reply, or set a follow-up reminder."
 
         acct_tag = f"[{acct}] " if (multi_account and acct) else ""
-        prefix = "VIP-Mail" if is_vip else "Wichtige Mail"
+        prefix = "VIP Mail" if is_vip else "Important Mail"
         backend_label = f"{mail.source_backend}/{acct}" if (multi_account and acct) else mail.source_backend
-        vip_note = " (VIP-Absender)" if is_vip else ""
+        vip_note = " (VIP sender)" if is_vip else ""
         fp_core = (
             f"mail:{mail.source_backend}:{acct}:{mail.msg_id or mail.subject.lower()}"
             if (multi_account and acct)
@@ -286,8 +286,8 @@ def analyze_comms(
         findings.append(CommsFinding(
             fingerprint=_sha(fp_core),
             source="mail",
-            title=f"{acct_tag}{prefix}: {mail.subject[:95] or '(Ohne Betreff)'}",
-            reason=f"Ungelesene Mail von {_short_sender(mail.sender)}{vip_note} (via {backend_label}, ungelesen belassen).",
+            title=f"{acct_tag}{prefix}: {mail.subject[:95] or '(No Subject)'}",
+            reason=f"Unread email from {_short_sender(mail.sender)}{vip_note} (via {backend_label}, left unread).",
             suggested_action=action,
             match_text=f"unread mail {mail.sender} {mail.subject}",
             source_key=src_key,
@@ -361,7 +361,7 @@ def _topic_tokens(text: str) -> set[str]:
 def _short_sender(raw: str) -> str:
     clean = " ".join((raw or "").split())
     if len(clean) <= 50:
-        return clean or "unbekannt"
+        return clean or "unknown"
     return clean[:47] + "…"
 
 

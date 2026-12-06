@@ -17,7 +17,7 @@ from .config import CommsConfig, read_comms_config_from_ctx
 from .imap_idle import MultiImapIdleManager
 from .store import CommsStore
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 
 def _start_periodic_poller(

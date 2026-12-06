@@ -17,7 +17,7 @@ pkg = load_plugin_package()
 
 class FakeCommsContext:
     def __init__(self):
-        self.profile_name = "ares"
+        self.profile_name = "personal"
         self.settings: dict = {"mode": "shadow"}
         self.commands: dict = {}
         self.cli_commands: dict = {}

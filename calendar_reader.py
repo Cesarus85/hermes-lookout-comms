@@ -99,7 +99,7 @@ def read_upcoming_events(
         return (
             [],
             "none",
-            f"Kein Kalender-Backend konfiguriert (google_token.json, {cfg.ics_url_env}, ics_paths oder gog).",
+            f"No calendar backend configured (google_token.json, {cfg.ics_url_env}, ics_paths, or gog).",
         )
 
     last_err: Optional[str] = None
@@ -132,16 +132,16 @@ def read_calendar_google_oauth(
     """
     token_path = resolve_google_token_path(cfg, env=env)
     if token_path is None:
-        return [], "google_token.json mit Calendar-Scope nicht gefunden"
+        return [], "google_token.json with Calendar scope not found"
     try:
         token_data = json.loads(token_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return [], f"google_token.json nicht lesbar: {exc}"
+        return [], f"google_token.json unreadable: {exc}"
 
     now = now_dt or datetime.now().astimezone()
     access_token, err = _ensure_google_access_token(token_data, now_dt=now, opener=opener)
     if err or not access_token:
-        return [], err or "kein gültiges OAuth-Access-Token"
+        return [], err or "no valid OAuth access token"
 
     time_min = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     time_max = (now + timedelta(hours=max(1, cfg.lookahead_hours))).astimezone(timezone.utc).strftime(
@@ -206,16 +206,16 @@ def list_google_calendars(
     """List readable Google Calendars strictly via HTTP GET (never mutates ``google_token.json``)."""
     token_path = resolve_google_token_path(cfg, env=env)
     if token_path is None:
-        return [], "google_token.json mit Calendar-Scope nicht gefunden"
+        return [], "google_token.json with Calendar scope not found"
     try:
         token_data = json.loads(token_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return [], f"google_token.json nicht lesbar: {exc}"
+        return [], f"google_token.json unreadable: {exc}"
 
     now = now_dt or datetime.now().astimezone()
     access_token, err = _ensure_google_access_token(token_data, now_dt=now, opener=opener)
     if err or not access_token:
-        return [], err or "kein gültiges OAuth-Access-Token"
+        return [], err or "no valid OAuth access token"
 
     url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=50"
     req = urllib.request.Request(
@@ -231,7 +231,7 @@ def list_google_calendars(
         with opener(req, timeout=15) as resp:
             raw = resp.read(1024 * 1024).decode("utf-8", errors="replace")
     except Exception as exc:
-        return [], f"Google CalendarList GET fehlgeschlagen: {str(exc)[:160]}"
+        return [], f"Google CalendarList GET failed: {str(exc)[:160]}"
 
     data = loads_json_tolerant(raw, default={})
     items = data.get("items") if isinstance(data, dict) else []
@@ -282,9 +282,9 @@ def _ensure_google_access_token(
     client_secret = str(token_data.get("client_secret") or "").strip()
     token_uri = str(token_data.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
     if not (refresh_token and client_id and client_secret):
-        return (token, None) if token else (None, "OAuth-Token abgelaufen und kein refresh_token vorhanden")
+        return (token, None) if token else (None, "OAuth token expired and no refresh_token available")
     if not token_uri.lower().startswith("https://"):
-        return None, "ungültige token_uri (nur https:// erlaubt)"
+        return None, "invalid token_uri (only https:// allowed)"
 
     body = urllib.parse.urlencode({
         "client_id": client_id,
@@ -306,10 +306,10 @@ def _ensure_google_access_token(
         with opener(req, timeout=15) as resp:
             payload = json.loads(resp.read(128 * 1024).decode("utf-8", errors="replace"))
     except Exception as exc:
-        return None, f"OAuth-Token-Refresh fehlgeschlagen: {str(exc)[:160]}"
+        return None, f"OAuth token refresh failed: {str(exc)[:160]}"
     refreshed = str((payload or {}).get("access_token") or "").strip()
     if not refreshed:
-        return None, "OAuth-Token-Refresh lieferte kein access_token"
+        return None, "OAuth token refresh did not return an access_token"
     return refreshed, None
 
 
@@ -474,7 +474,7 @@ def parse_gog_events(
         resp_status = _extract_self_response_status(row)
         events.append(CalendarEvent(
             event_id=str(row.get("id") or ""),
-            title=str(row.get("summary") or row.get("title") or "(Ohne Titel)").strip(),
+            title=str(row.get("summary") or row.get("title") or "(Untitled)").strip(),
             start=start_dt,
             end=end_dt,
             all_day=all_day,
@@ -511,7 +511,7 @@ def _build_ics_event(fields: dict[str, str], *, default_tz: Any) -> Optional[Cal
         end_dt = start_dt + (timedelta(days=1) if all_day else timedelta(hours=1))
     return CalendarEvent(
         event_id=fields.get("UID", ""),
-        title=fields.get("SUMMARY", "(Ohne Titel)") or "(Ohne Titel)",
+        title=fields.get("SUMMARY", "(Untitled)") or "(Untitled)",
         start=start_dt,
         end=end_dt,
         all_day=all_day,

@@ -81,17 +81,17 @@ def resolve_imap_credentials(
         raw_h = str(environ.get("HIMALAYA_CONFIG") or "").strip()
         cfg_path = Path(raw_h).expanduser() if raw_h else (Path.home() / ".config" / "himalaya" / "config.toml")
     if not cfg_path.is_file():
-        return None, "Weder PROACTIVE_IMAP_* noch ~/.config/himalaya/config.toml gefunden."
+        return None, "Neither PROACTIVE_IMAP_* nor ~/.config/himalaya/config.toml found."
     if tomllib is None:
-        return None, "Python >= 3.11 (tomllib) benötigt, um Himalaya-Config zu lesen."
+        return None, "Python >= 3.11 (tomllib) required to read Himalaya config."
     try:
         parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return None, f"Himalaya-Config nicht lesbar: {str(exc)[:120]}"
+        return None, f"Himalaya config unreadable: {str(exc)[:120]}"
 
     accounts = parsed.get("accounts")
     if not isinstance(accounts, dict) or not accounts:
-        return None, "Keine Accounts in Himalaya-Config gefunden."
+        return None, "No accounts found in Himalaya config."
 
     acct_name = (cfg.account or "").strip()
     acct_data: Optional[dict[str, Any]] = None
@@ -108,17 +108,17 @@ def resolve_imap_credentials(
             acct_name = str(first_name)
             acct_data = accounts[first_name] if isinstance(accounts[first_name], dict) else None
     if acct_data is None:
-        return None, f"Himalaya-Account `{acct_name}` nicht gefunden."
+        return None, f"Himalaya account `{acct_name}` not found."
 
     backend = acct_data.get("backend")
     if not isinstance(backend, dict) or str(backend.get("type") or "").lower() != "imap":
-        return None, f"Himalaya-Account `{acct_name}` nutzt kein IMAP-Backend."
+        return None, f"Himalaya account `{acct_name}` does not use an IMAP backend."
 
     host = str(backend.get("host") or "").strip()
     port = int(backend.get("port") or 993)
     user = str(backend.get("login") or acct_data.get("email") or "").strip()
     if not host or not user:
-        return None, f"Himalaya-Account `{acct_name}` hat kein host/login konfiguriert."
+        return None, f"Himalaya account `{acct_name}` is missing host/login."
 
     auth = backend.get("auth") if isinstance(backend.get("auth"), dict) else {}
     password = ""
@@ -129,9 +129,9 @@ def resolve_imap_credentials(
         try:
             argv = shlex.split(cmd_str)
         except ValueError as exc:
-            return None, f"Ungültiger Himalaya auth.cmd: {exc}"
+            return None, f"Invalid Himalaya auth.cmd: {exc}"
         if not argv:
-            return None, "Leerer Himalaya auth.cmd."
+            return None, "Empty Himalaya auth.cmd."
         if command_runner is not None:
             rc, stdout, stderr = command_runner(argv)
         else:
@@ -146,16 +146,16 @@ def resolve_imap_credentials(
                 )
                 rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
             except (OSError, subprocess.SubprocessError) as exc:
-                return None, f"Passwort-Abruf fehlgeschlagen: {str(exc)[:120]}"
+                return None, f"Password command failed: {str(exc)[:120]}"
         if rc != 0:
             err = (stderr or stdout or f"exit {rc}").strip()[:140]
-            return None, f"Passwort-Abruf fehlgeschlagen ({err})"
+            return None, f"Password command failed ({err})"
         password = (stdout or "").strip()
     else:
-        return None, f"Himalaya-Account `{acct_name}` hat kein unterstütztes Passwort-Auth (`raw`/`cmd`)."
+        return None, f"Himalaya account `{acct_name}` has no supported password auth (`raw`/`cmd`)."
 
     if not password:
-        return None, f"Leeres Passwort für Himalaya-Account `{acct_name}`."
+        return None, f"Empty password for Himalaya account `{acct_name}`."
 
     return ImapCredentials(
         host=host,
@@ -277,7 +277,7 @@ class ImapIdleWatcher:
 
             creds, err = self._cred_resolver(cfg)
             if err or creds is None:
-                self._set_state(connected=False, last_error=err or "Keine IMAP-Zugangsdaten")
+                self._set_state(connected=False, last_error=err or "No IMAP credentials available")
                 if stop_event.wait(min(300.0, max(60.0, backoff))):
                     return
                 backoff = min(300.0, backoff * 2.0)
@@ -302,7 +302,7 @@ class ImapIdleWatcher:
             # CRITICAL: readonly=True sends IMAP EXAMINE — server-enforced read-only!
             status, data = conn.select(folder, readonly=True)
             if status != "OK":
-                raise RuntimeError(f"EXAMINE {folder} fehlgeschlagen: {status}")
+                raise RuntimeError(f"EXAMINE {folder} failed: {status}")
 
             last_exists = 0
             if data and isinstance(data[0], (bytes, bytearray)):
@@ -319,7 +319,7 @@ class ImapIdleWatcher:
                 conn.send(tag_bytes + b" IDLE\r\n")
                 cont = conn.readline()
                 if not cont.startswith(b"+"):
-                    raise RuntimeError(f"Server lehnte IMAP IDLE ab: {cont[:80]!r}")
+                    raise RuntimeError(f"Server rejected IMAP IDLE: {cont[:80]!r}")
 
                 idle_started = time.monotonic()
                 triggered = False
@@ -337,7 +337,7 @@ class ImapIdleWatcher:
                         except (socket.timeout, TimeoutError):
                             continue
                         if not line:
-                            raise ConnectionError("IMAP-Verbindung vom Server geschlossen")
+                            raise ConnectionError("IMAP connection closed by server")
                         if _BYE_RE.match(line.strip()):
                             server_bye = True
                             break
@@ -361,7 +361,7 @@ class ImapIdleWatcher:
                     conn.send(b"DONE\r\n")
                     _drain_until_tag(conn, tag_bytes)
                 else:
-                    raise ConnectionError("IMAP-Server sendete BYE")
+                    raise ConnectionError("IMAP server sent BYE")
 
                 if triggered and not stop_event.is_set():
                     self._set_state(event_ts=int(time.time()))

@@ -127,12 +127,12 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         titles = [f.title for f in findings]
 
         self.assertIn("mail_calendar", sources)
-        self.assertTrue(any("Termin-Überschneidung" in t for t in titles))
+        self.assertTrue(any("Schedule Overlap" in t for t in titles))
         self.assertTrue(any("Check-in für Ihren Flug" in t for t in titles))
         self.assertTrue(any("Rückmeldung zur Frist" in t for t in titles))
         appt_findings = [f for f in findings if "Termin Hautarzt" in f.title]
         self.assertEqual(len(appt_findings), 1)
-        self.assertIn("Zuerst im Kalender", appt_findings[0].suggested_action)
+        self.assertIn("Calendar first", appt_findings[0].suggested_action)
         # Newsletter completely filtered out!
         self.assertFalse(any("Rabatt" in t for t in titles))
 
@@ -147,7 +147,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                 store=store,
                 get_config=lambda: load_comms_config(cfg_state),
                 set_config=lambda k, v: cfg_state.__setitem__(k, v),
-                profile_name_provider=lambda: "ares",
+                profile_name_provider=lambda: "personal",
                 emit_finding=lambda payload: (emitted.append(payload) or 1),
                 has_proactive_core=lambda: True,
                 mail_reader=lambda _c, **_kw: ([], "himalaya", None),
@@ -173,10 +173,10 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertEqual(len(res3.new_findings), 0)
             self.assertGreater(res3.skipped_duplicates, 0)
 
-            # Interval default is 0.5h and /comms interval accepts German comma
+            # Interval default is 0.5h and /comms interval accepts decimal comma
             self.assertEqual(load_comms_config({}).interval_hours, 0.5)
             out_iv = ctrl.handle_slash("interval 0,5")
-            self.assertIn("30 Min.", out_iv)
+            self.assertIn("30 min", out_iv)
             self.assertEqual(cfg_state["interval_hours"], 0.5)
             store.close()
 
@@ -361,21 +361,21 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         events = parse_ics_text(SAMPLE_ICS, now_dt=self.now, lookahead_hours=48)
         mails = [
             # Plain subject from VIP sender -> MUST pass even without keywords!
-            MailEnvelope("v1", "Schule <sekretariat@schule-forchheim.de>", "Kurze Info zu morgen", self.now, True, "himalaya", "gmail"),
+            MailEnvelope("v1", "School <office@school.example>", "Quick note about tomorrow", self.now, True, "himalaya", "personal"),
             # Urgent/reschedule mail from ignored sender -> MUST be dropped everywhere!
-            MailEnvelope("i1", "Werbe-Praxis <spam@ignore-me.de>", "Zahnarzt Termin verschoben auf 16:00", self.now, True, "himalaya", "gmail"),
-            MailEnvelope("i2", "Nerviger Shop <offers@ignore-me.de>", "Dringend Rechnung prüfen", self.now, True, "himalaya", "gmail"),
+            MailEnvelope("i1", "Promo Clinic <spam@ignore-me.example>", "Dentist appointment rescheduled to 16:00", self.now, True, "himalaya", "personal"),
+            MailEnvelope("i2", "Noisy Shop <offers@ignore-me.example>", "Urgent invoice payment due", self.now, True, "himalaya", "personal"),
         ]
         findings = analyze_comms(
             mails=mails,
             events=events,
-            vip_senders=("@schule-forchheim.de",),
-            ignore_senders=("@ignore-me.de",),
+            vip_senders=("@school.example",),
+            ignore_senders=("@ignore-me.example",),
             now_dt=self.now,
         )
         titles = [f.title for f in findings]
-        self.assertTrue(any(t.startswith("VIP-Mail: Kurze Info zu morgen") for t in titles), titles)
-        self.assertFalse(any("ignore-me" in f.reason.lower() or "Werbe-Praxis" in f.reason for f in findings))
+        self.assertTrue(any(t.startswith("VIP Mail: Quick note about tomorrow") for t in titles), titles)
+        self.assertFalse(any("ignore-me" in f.reason.lower() or "Promo Clinic" in f.reason for f in findings))
         self.assertFalse(any(f.source == "mail_calendar" for f in findings))
 
         # Test slash commands /comms vip and /comms ignore
@@ -394,17 +394,17 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                 store=store,
                 get_config=lambda: load_comms_config(cfg_state),
                 set_config=_set_nested,
-                profile_name_provider=lambda: "ares",
+                profile_name_provider=lambda: "personal",
             )
-            self.assertIn("hinzugefügt", ctrl.handle_slash("vip add @schule.de"))
-            self.assertIn("@schule.de", ctrl.handle_slash("vip list"))
-            self.assertEqual(load_comms_config(cfg_state).mail.vip_senders, ("@schule.de",))
-            self.assertIn("entfernt", ctrl.handle_slash("vip remove @schule.de"))
+            self.assertIn("Added", ctrl.handle_slash("vip add @school.example"))
+            self.assertIn("@school.example", ctrl.handle_slash("vip list"))
+            self.assertEqual(load_comms_config(cfg_state).mail.vip_senders, ("@school.example",))
+            self.assertIn("Removed", ctrl.handle_slash("vip remove @school.example"))
             self.assertEqual(load_comms_config(cfg_state).mail.vip_senders, ())
 
-            self.assertIn("hinzugefügt", ctrl.handle_slash("ignore add spam@shop.de"))
-            self.assertIn("spam@shop.de", ctrl.handle_slash("ignore list"))
-            self.assertIn("geleert", ctrl.handle_slash("ignore clear"))
+            self.assertIn("Added", ctrl.handle_slash("ignore add spam@shop.example"))
+            self.assertIn("spam@shop.example", ctrl.handle_slash("ignore list"))
+            self.assertIn("Cleared", ctrl.handle_slash("ignore clear"))
             self.assertEqual(load_comms_config(cfg_state).mail.ignore_senders, ())
             store.close()
 
@@ -412,15 +412,15 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         raw_cal = json.dumps({
             "items": [
                 {
-                    "id": "ev-picnic",
-                    "summary": "Picnic",
+                    "id": "ev-gathering",
+                    "summary": "Team Gathering",
                     "start": {"dateTime": "2026-12-04T10:00:00Z"},
                     "end": {"dateTime": "2026-12-04T11:00:00Z"},
                     "attendees": [{"email": "me@example.com", "self": True, "responseStatus": "accepted"}],
                 },
                 {
-                    "id": "ev-schuetzen",
-                    "summary": "Training Schützen Extra",
+                    "id": "ev-practice",
+                    "summary": "Club Practice Extra",
                     "start": {"dateTime": "2026-12-04T16:00:00Z"},
                     "end": {"dateTime": "2026-12-04T18:00:00Z"},
                     "attendees": [{"email": "me@example.com", "self": True, "responseStatus": "needsAction"}],
@@ -434,45 +434,45 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
 
         mails = [
             # Already accepted in Google Calendar -> MUST be skipped (zero duplicate noise)!
-            MailEnvelope("inv1", "Verein <info@verein.de>", "Einladung: Picnic - Fr 4. Dez. 2026 10:00 - 11:00", self.now, True, "himalaya", "gmail"),
+            MailEnvelope("inv1", "Club <info@club.example>", "Invitation: Team Gathering - Fri 4. Dec. 2026 10:00 - 11:00", self.now, True, "himalaya", "personal"),
             # Present in calendar but needsAction -> kept with smarter suggested_action + full 95-char subject!
-            MailEnvelope("inv2", "Verein <info@verein.de>", "Einladung: Training Schützen Extra - Fr 4. Dez. 2026 16:00 - 18:00 (Halle Nord)", self.now, True, "himalaya", "gmail"),
-            # Different date (7. Jan. 2027) -> NOT matched against Dec 4 event, keeps "Zuerst im Kalender"!
-            MailEnvelope("inv3", "Verein <info@verein.de>", "Einladung: Training Schützen Extra - Do 7. Jan. 2027 16:00 - 18:00", self.now, True, "himalaya", "gmail"),
+            MailEnvelope("inv2", "Club <info@club.example>", "Invitation: Club Practice Extra - Fri 4. Dec. 2026 16:00 - 18:00 (North Hall)", self.now, True, "himalaya", "personal"),
+            # Different date (7. Jan. 2027) -> NOT matched against Dec 4 event, keeps "Calendar first"!
+            MailEnvelope("inv3", "Club <info@club.example>", "Invitation: Club Practice Extra - Thu 7. Jan. 2027 16:00 - 18:00", self.now, True, "himalaya", "personal"),
         ]
         findings = analyze_comms(mails=mails, events=events, now_dt=self.now)
         mail_findings = [f for f in findings if f.source == "mail"]
         self.assertEqual(len(mail_findings), 2, [f.title for f in mail_findings])
-        self.assertFalse(any("Picnic" in f.title for f in mail_findings))
+        self.assertFalse(any("Team Gathering" in f.title for f in mail_findings))
 
-        dec4 = next(f for f in mail_findings if "4. Dez." in f.title)
-        self.assertIn("Steht bereits im Kalender", dec4.suggested_action)
-        self.assertIn("(Halle Nord)", dec4.title)  # Wider [:95] slice preserves full context!
+        dec4 = next(f for f in mail_findings if "4. Dec." in f.title)
+        self.assertIn("Already on your calendar", dec4.suggested_action)
+        self.assertIn("(North Hall)", dec4.title)  # Wider [:95] slice preserves full context!
 
         jan7 = next(f for f in mail_findings if "7. Jan." in f.title)
-        self.assertIn("Zuerst im Kalender", jan7.suggested_action)
+        self.assertIn("Calendar first", jan7.suggested_action)
 
     def test_v030_auto_resolve_read_mails_and_past_events_failsafe_on_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = CommsStore(data_dir=Path(tmp) / "comms")
-            cfg_state = {"mode": "active", "mail": {"account": "gmail"}}
+            cfg_state = {"mode": "active", "mail": {"account": "personal"}}
             emitted_findings: list[dict] = []
             emitted_resolves: list[dict] = []
             clock = [self.now]
 
             mail_fixture = [[
-                MailEnvelope("42", "Arzt <praxis@arzt.de>", "Termin Zahnarzt Kontrolle", self.now, True, "himalaya", "gmail"),
+                MailEnvelope("42", "Clinic <clinic@example.org>", "Dentist checkup appointment", self.now, True, "himalaya", "personal"),
             ], None]
             ev_end = self.now + timedelta(hours=3)
             ev_fixture = [[
-                CalendarEvent("ev-flight", "Flug LH400", self.now + timedelta(hours=2), ev_end, False, "FRA", "google_oauth"),
+                CalendarEvent("ev-flight", "Flight LH400", self.now + timedelta(hours=2), ev_end, False, "FRA", "google_oauth"),
             ]]
 
             ctrl = CommsController(
                 store=store,
                 get_config=lambda: load_comms_config(cfg_state),
                 set_config=lambda _k, _v: None,
-                profile_name_provider=lambda: "ares",
+                profile_name_provider=lambda: "personal",
                 emit_finding=lambda p: (emitted_findings.append(p) or 1),
                 emit_resolve=lambda p: (emitted_resolves.append(p) or 1),
                 has_proactive_core=lambda: True,
@@ -502,7 +502,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertEqual(res3.resolved_count, 2)
             self.assertEqual(len(emitted_resolves), 1)
             self.assertEqual(len(emitted_resolves[0]["fingerprints"]), 2)
-            self.assertIn("erledigt", ctrl.format_inbox())
+            self.assertIn("resolved", ctrl.format_inbox())
 
             # Scan 4: already resolved -> does not emit duplicate resolve
             res4 = ctrl.run_scan(force=True)
@@ -513,14 +513,14 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
     def test_v030_multi_account_tagging_and_google_calendar_discover(self):
         # 1. Multi-account tagging & distinct fingerprints even with colliding msg_ids
         mails = [
-            MailEnvelope("42", "Chef <chef@firma.de>", "Dringend: Freigabe", self.now, True, "himalaya", "gmail"),
-            MailEnvelope("42", "Mitglied <k@verein.de>", "Dringend: Freigabe", self.now, True, "himalaya", "sportaktiv"),
+            MailEnvelope("42", "Lead <lead@company.example>", "Urgent: please confirm", self.now, True, "himalaya", "personal"),
+            MailEnvelope("42", "Member <m@club.example>", "Urgent: please confirm", self.now, True, "himalaya", "work"),
         ]
         findings = analyze_comms(mails=mails, events=[], multi_account=True, now_dt=self.now)
         self.assertEqual(len(findings), 2)
         self.assertNotEqual(findings[0].fingerprint, findings[1].fingerprint)
-        self.assertTrue(findings[0].title.startswith("[gmail] Wichtige Mail:"))
-        self.assertTrue(findings[1].title.startswith("[sportaktiv] Wichtige Mail:"))
+        self.assertTrue(findings[0].title.startswith("[personal] Important Mail:"))
+        self.assertTrue(findings[1].title.startswith("[work] Important Mail:"))
 
         # 2. /comms mail accounts & /comms calendar discover/add/remove + read-only GET check
         with tempfile.TemporaryDirectory() as tmp:
@@ -549,8 +549,8 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                 seen_methods.append((req.get_method(), req.full_url))
                 return _FakeResp(json.dumps({
                     "items": [
-                        {"id": "stefan@gmail.com", "summary": "Stefan", "primary": True, "accessRole": "owner"},
-                        {"id": "family123@group.calendar.google.com", "summary": "Familie Maier", "accessRole": "writer"},
+                        {"id": "alice@example.org", "summary": "Alice", "primary": True, "accessRole": "owner"},
+                        {"id": "family123@group.calendar.google.com", "summary": "Family Calendar", "accessRole": "writer"},
                     ]
                 }))
 
@@ -563,13 +563,13 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(len(cals), 2)
             self.assertEqual(cals[0]["primary"], "true")
-            self.assertEqual(cals[1]["summary"], "Familie Maier")
+            self.assertEqual(cals[1]["summary"], "Family Calendar")
             self.assertEqual(seen_methods[0][0], "GET")
             self.assertIn("/users/me/calendarList", seen_methods[0][1])
             self.assertEqual(token_file.read_text(encoding="utf-8"), token_payload)
 
             store = CommsStore(data_dir=hermes_home / "comms")
-            cfg_state: dict = {"mode": "active", "mail": {"account": "gmail"}, "calendar": {"calendar_ids": ["primary"]}}
+            cfg_state: dict = {"mode": "active", "mail": {"account": "personal"}, "calendar": {"calendar_ids": ["primary"]}}
 
             def _set_nested(key: str, val):
                 parts = key.split(".")
@@ -582,41 +582,41 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                 store=store,
                 get_config=lambda: load_comms_config(cfg_state),
                 set_config=_set_nested,
-                profile_name_provider=lambda: "ares",
+                profile_name_provider=lambda: "personal",
                 calendar_lister=lambda cfg, **kw: list_google_calendars(cfg, env={"HERMES_HOME": str(hermes_home)}, opener=_fake_opener, **kw),
                 now_provider=lambda: self.now,
             )
-            # Adding a second account carries over existing "gmail"!
-            out_add = ctrl.handle_slash("mail accounts add sportaktiv")
-            self.assertIn("gmail, sportaktiv", out_add)
-            self.assertEqual(load_comms_config(cfg_state).mail.effective_accounts(), ("gmail", "sportaktiv"))
-            out_rem = ctrl.handle_slash("mail accounts remove sportaktiv")
-            self.assertIn("entfernt", out_rem)
-            self.assertEqual(load_comms_config(cfg_state).mail.effective_accounts(), ("gmail",))
+            # Adding a second account carries over existing "personal"!
+            out_add = ctrl.handle_slash("mail accounts add work")
+            self.assertIn("personal, work", out_add)
+            self.assertEqual(load_comms_config(cfg_state).mail.effective_accounts(), ("personal", "work"))
+            out_rem = ctrl.handle_slash("mail accounts remove work")
+            self.assertIn("Removed", out_rem)
+            self.assertEqual(load_comms_config(cfg_state).mail.effective_accounts(), ("personal",))
 
             # Calendar discover + add + remove
             out_disc = ctrl.handle_slash("calendar discover")
-            self.assertIn("Familie Maier", out_disc)
+            self.assertIn("Family Calendar", out_disc)
             self.assertIn("family123@group.calendar.google.com", out_disc)
-            self.assertIn("hinzugefügt", ctrl.handle_slash("calendar add family123@group.calendar.google.com"))
+            self.assertIn("Added", ctrl.handle_slash("calendar add family123@group.calendar.google.com"))
             self.assertEqual(
                 load_comms_config(cfg_state).calendar.calendar_ids,
                 ("primary", "family123@group.calendar.google.com"),
             )
-            self.assertIn("entfernt", ctrl.handle_slash("calendar remove family123@group.calendar.google.com"))
+            self.assertIn("Removed", ctrl.handle_slash("calendar remove family123@group.calendar.google.com"))
             self.assertEqual(load_comms_config(cfg_state).calendar.calendar_ids, ("primary",))
             store.close()
 
         # 3. MultiImapIdleManager cleanly manages per-account watchers & stops all
         mgr = MultiImapIdleManager(
-            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, accounts=("gmail", "sportaktiv")),
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, accounts=("personal", "work")),
             on_new_mail=lambda: None,
             cred_resolver=lambda _c: (None, "no creds in unit test"),
         )
         try:
-            mgr.sync(load_comms_config({"mode": "active", "mail": {"realtime_idle": True, "accounts": ["gmail", "sportaktiv"]}}), runtime_allowed=True)
+            mgr.sync(load_comms_config({"mode": "active", "mail": {"realtime_idle": True, "accounts": ["personal", "work"]}}), runtime_allowed=True)
             snaps = mgr.snapshots()
-            self.assertEqual(set(snaps.keys()), {"gmail", "sportaktiv"})
+            self.assertEqual(set(snaps.keys()), {"personal", "work"})
         finally:
             mgr.stop()
             self.assertEqual(mgr.snapshots(), {})
@@ -626,26 +626,26 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         from hermes_proactive_comms_pkg import mail_reader as mr
 
         def _fake_single(cfg: MailConfig, *, now, environ):
-            if cfg.account == "gmail":
-                return [MailEnvelope("1", "a@b.de", "Rechnung", now, True, "himalaya", "gmail")], "himalaya", None
-            if cfg.account == "sportaktiv":
-                return [MailEnvelope("2", "c@d.de", "Termin", now, True, "himalaya", "sportaktiv")], "himalaya", None
+            if cfg.account == "personal":
+                return [MailEnvelope("1", "a@b.example", "Invoice", now, True, "himalaya", "personal")], "himalaya", None
+            if cfg.account == "work":
+                return [MailEnvelope("2", "c@d.example", "Meeting", now, True, "himalaya", "work")], "himalaya", None
             return [], "himalaya", "auth error"
 
         with mock.patch.object(mr, "_read_single_account_mail", side_effect=_fake_single):
             items, backend, err = mr.read_unread_mail(
-                MailConfig(accounts=("gmail", "sportaktiv")), now_dt=self.now, env={}
+                MailConfig(accounts=("personal", "work")), now_dt=self.now, env={}
             )
             self.assertIsNone(err)
             self.assertEqual(backend, "himalaya")
-            self.assertEqual([m.account_label for m in items], ["gmail", "sportaktiv"])
+            self.assertEqual([m.account_label for m in items], ["personal", "work"])
 
             # Partial error preserves successful account items while reporting error (so auto-resolve stays fail-safe)
             items2, _b2, err2 = mr.read_unread_mail(
-                MailConfig(accounts=("gmail", "broken")), now_dt=self.now, env={}
+                MailConfig(accounts=("personal", "broken")), now_dt=self.now, env={}
             )
             self.assertEqual(len(items2), 1)
-            self.assertEqual(items2[0].account_label, "gmail")
+            self.assertEqual(items2[0].account_label, "personal")
             self.assertIsNotNone(err2)
             assert err2 is not None
             self.assertIn("[broken]", err2)

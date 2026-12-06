@@ -67,7 +67,7 @@ def _read_single_account_mail(
             order.append("gog")
 
     if not order:
-        return [], "none", "Kein E-Mail-Backend konfiguriert/gefunden (himalaya, gog oder PROACTIVE_IMAP_*)."
+        return [], "none", "No email backend configured/found (himalaya, gog, or PROACTIVE_IMAP_*)."
 
     last_err: Optional[str] = None
     for backend in order:
