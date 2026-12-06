@@ -3,7 +3,7 @@
 #   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive-comms/main/hermes-pack-comms.yaml
 pack_version: 1
 name: hermes-proactivity-comms-pack
-version: "0.4.1"
+version: "0.4.2"
 author: "Stefan Maier (Cesarus85)"
 description: >-
   Complete bundle: cleanly toggleable zero-residue proactivity (hermes-proactive)
@@ -11,6 +11,6 @@ description: >-
   (hermes-proactive-comms). Both plugins start safely in shadow mode.
 plugins:
   - repo: https://github.com/Cesarus85/hermes-proactive
-    ref: "5ff5be1b77585f0becfa244ae757617899023340"
+    ref: "bed8137f8b28835242ba9acc8824b92521f3a203"
   - repo: https://github.com/Cesarus85/hermes-proactive-comms
-    ref: "41c0ffe10223fc6c5c8e893cb9366dbce4588aac"
+    ref: "5c1fd660084564680514609ef26aceae27b4ee2c"
