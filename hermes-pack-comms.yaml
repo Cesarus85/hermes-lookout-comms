@@ -3,16 +3,16 @@
 #   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout-comms/main/hermes-pack-comms.yaml
 pack_version: 1
 name: hermes-lookout-comms-pack
-version: "0.7.1"
+version: "0.8.0"
 author: "Stefan Maier (Cesarus85)"
 description: >-
   Complete Hermes Lookout bundle: cleanly toggleable zero-residue proactive
   monitor & delivery gate (hermes-lookout) plus strictly read-only Email &
-  Calendar companion with realtime IMAP IDLE, read-only VIP warmup, and
-  natural-language tools (hermes-lookout-comms). Both plugins start safely in
-  shadow mode.
+  Calendar companion with realtime IMAP IDLE, optional Stage 2 headers-only AI
+  mail triage (default off), read-only VIP warmup, and natural-language tools
+  (hermes-lookout-comms). Both plugins start safely in shadow mode.
 plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
-    ref: "753fb7f93c29da2ae6a0e408d5afedc47c8b6df5"
+    ref: "c8f616c3d174fac654f8ea0dd96e777d5b8f7b84"
   - repo: https://github.com/Cesarus85/hermes-lookout-comms
-    ref: "57a279abd2b00dd2b914dd97f90b5d81b54b7902"
+    ref: "d78bfb2d56f4a8b6a0ed4444098dc8f034deb31d"
