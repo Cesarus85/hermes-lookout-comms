@@ -21,7 +21,7 @@ from typing import Any, Callable, Mapping, Optional
 import urllib.parse
 import urllib.request
 
-from .config import CalendarConfig
+from .config import CalendarConfig, resolve_env_value
 from .mail_reader import find_binary, loads_json_tolerant
 
 
@@ -81,7 +81,7 @@ def read_upcoming_events(
     now = now_dt or datetime.now().astimezone()
     environ = env if env is not None else os.environ
 
-    has_ics = bool(cfg.ics_paths or (environ.get(cfg.ics_url_env) or "").strip())
+    has_ics = bool(cfg.ics_paths or resolve_env_value(environ, cfg.ics_url_env))
     has_google_oauth = resolve_google_token_path(cfg, env=environ) is not None
     order: list[str]
     if cfg.backend != "auto":
@@ -169,7 +169,7 @@ def read_calendar_google_oauth(
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Accept": "application/json",
-                "User-Agent": "hermes-proactive-comms/0.1",
+                "User-Agent": "hermes-lookout-comms/0.4",
             },
         )
         try:
@@ -224,7 +224,7 @@ def list_google_calendars(
         headers={
             "Authorization": f"Bearer {access_token}",
             "Accept": "application/json",
-            "User-Agent": "hermes-proactive-comms/0.3",
+            "User-Agent": "hermes-lookout-comms/0.4",
         },
     )
     try:
@@ -299,7 +299,7 @@ def _ensure_google_access_token(
         headers={
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
-            "User-Agent": "hermes-proactive-comms/0.1",
+            "User-Agent": "hermes-lookout-comms/0.4",
         },
     )
     try:
@@ -337,13 +337,13 @@ def read_calendar_ics(
         except OSError as exc:
             errors.append(f"ICS read failed ({p.name}): {exc}")
 
-    url = str(environ.get(cfg.ics_url_env) or "").strip()
+    url = resolve_env_value(environ, cfg.ics_url_env)
     if url:
         if not url.lower().startswith("https://"):
             errors.append(f"{cfg.ics_url_env} must use https://")
         else:
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "hermes-proactive-comms/0.1"})
+                req = urllib.request.Request(url, headers={"User-Agent": "hermes-lookout-comms/0.4"})
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
                 events.extend(parse_ics_text(raw, now_dt=now, lookahead_hours=cfg.lookahead_hours))

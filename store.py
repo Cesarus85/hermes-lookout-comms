@@ -1,6 +1,6 @@
-"""Isolated SQLite storage for hermes-proactive-comms.
+"""Isolated SQLite storage for hermes-lookout-comms.
 
-All persistent data lives strictly under ``<HERMES_HOME>/plugin-data/hermes-proactive-comms/``.
+All persistent data lives strictly under ``<HERMES_HOME>/plugin-data/hermes-lookout-comms/``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Optional, Sequence
 
-PLUGIN_STORAGE_NAME = "hermes-proactive-comms"
+PLUGIN_STORAGE_NAME = "hermes-lookout-comms"
 DB_FILENAME = "comms.db"
 
 _SCHEMA_SQL = """
@@ -56,7 +56,7 @@ def resolve_default_data_dir() -> Path:
 
 
 class CommsStore:
-    """Thread-safe, profile-isolated SQLite dedup store for hermes-proactive-comms."""
+    """Thread-safe, profile-isolated SQLite dedup store for hermes-lookout-comms."""
 
     def __init__(self, data_dir: Optional[Path] = None) -> None:
         self._explicit_dir = Path(data_dir) if data_dir is not None else None

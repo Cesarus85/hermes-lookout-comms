@@ -1,10 +1,11 @@
-"""hermes-proactive-comms — Strictly read-only Email & Calendar companion plugin for Hermes Agent.
+"""hermes-lookout-comms — Strictly read-only Email & Calendar companion plugin for Hermes Agent.
 
 Zero-residue & read-only contract:
 - Never sends mail, never marks mail as read (\\Seen), never creates/edits/deletes calendar events.
 - Never mutates SOUL.md, MEMORY.md, cron/jobs.json, or foreign config keys.
-- Emits findings on ``hermes-proactive-comms:finding`` so ``hermes-proactive`` automatically
-  filters them through declines, quiet hours, daily push caps, and Telegram/Desktop delivery.
+- Emits findings on ``hermes-lookout-comms:finding`` so ``hermes-lookout`` automatically
+  filters them through declines, quiet hours, adaptive silence, daily push caps, and
+  Telegram/Desktop delivery.
 """
 
 from __future__ import annotations
@@ -16,8 +17,14 @@ from .commands import CommsController
 from .config import CommsConfig, read_comms_config_from_ctx
 from .imap_idle import MultiImapIdleManager
 from .store import CommsStore
+from .tools import (
+    COMMS_RULES_SCHEMA,
+    COMMS_RULES_TOOL_NAME,
+    COMMS_TOOLSET_NAME,
+    build_comms_rules_handler,
+)
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 
 def _start_periodic_poller(
@@ -44,7 +51,7 @@ def _start_periodic_poller(
             except Exception:
                 pass
 
-    t = threading.Thread(target=_loop, name="hermes-proactive-comms-poller", daemon=True)
+    t = threading.Thread(target=_loop, name="hermes-lookout-comms-poller", daemon=True)
     t.start()
     return t
 
@@ -67,7 +74,7 @@ def register(ctx: Any) -> None:
 
     def _has_proactive_core() -> bool:
         try:
-            return bool(ctx.has_plugin("hermes-proactive"))
+            return bool(ctx.has_plugin("hermes-lookout"))
         except Exception:
             return False
 
@@ -109,15 +116,24 @@ def register(ctx: Any) -> None:
     )
     controller_holder.append(controller)
 
+    if hasattr(ctx, "register_tool"):
+        ctx.register_tool(
+            name=COMMS_RULES_TOOL_NAME,
+            toolset=COMMS_TOOLSET_NAME,
+            schema=COMMS_RULES_SCHEMA,
+            handler=build_comms_rules_handler(controller),
+            description=COMMS_RULES_SCHEMA["description"],
+        )
+
     ctx.register_command(
         "comms",
         controller.handle_slash,
-        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, vip, ignore, mail, calendar, realtime, doctor)",
-        args_hint="[status|mode|scan|inbox|vip|ignore|mail|calendar|realtime|doctor]",
+        description="Control read-only Mail & Calendar scanner (status, mode, scan, inbox, warmup, vip, ignore, mail, calendar, realtime, doctor)",
+        args_hint="[status|mode|scan|inbox|warmup|vip|ignore|mail|calendar|realtime|doctor]",
     )
     ctx.register_cli_command(
         "comms",
-        help="Manage hermes-proactive-comms (status, mode, scan, inbox, vip, ignore, mail, calendar, realtime, doctor, teardown)",
+        help="Manage hermes-lookout-comms (status, mode, scan, inbox, warmup, vip, ignore, mail, calendar, realtime, doctor, teardown)",
         setup_fn=controller.setup_cli,
         handler_fn=controller.handle_cli,
     )

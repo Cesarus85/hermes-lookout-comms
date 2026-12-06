@@ -12,9 +12,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from email.utils import parseaddr
 import hashlib
 import re
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from .calendar_reader import CalendarEvent
 from .mail_reader import MailEnvelope
@@ -117,6 +118,7 @@ class CommsFinding:
     match_text: str
     source_key: str = ""      # e.g. "gmail:42" for mail auto-resolve
     expires_at: Optional[int] = None  # Unix timestamp when calendar event ends
+    priority: str = "normal"  # high | normal | low
 
     def to_event_payload(self) -> dict[str, str]:
         return {
@@ -126,6 +128,7 @@ class CommsFinding:
             "reason": self.reason,
             "suggested_action": self.suggested_action,
             "match_text": self.match_text,
+            "priority": self.priority,
         }
 
 
@@ -181,6 +184,7 @@ def analyze_comms(
                     match_text=f"mail calendar clash {ev.title} {mail.subject}",
                     source_key=src_key,
                     expires_at=int(ev.end.timestamp()),
+                    priority="high",
                 ))
                 matched_mail_keys.add(mail_key)
                 break
@@ -215,6 +219,7 @@ def analyze_comms(
                 suggested_action="Check travel time/buffer or reschedule one of the events.",
                 match_text=f"calendar clash {a.title} {b.title}",
                 expires_at=int(max(a.end, b.end).timestamp()),
+                priority="high" if gap < timedelta(0) else "normal",
             ))
 
     # 3. Important upcoming calendar events (travel, doctor, deadline, or explicit location within 24h)
@@ -291,9 +296,59 @@ def analyze_comms(
             suggested_action=action,
             match_text=f"unread mail {mail.sender} {mail.subject}",
             source_key=src_key,
+            priority="high" if is_vip else "normal",
         ))
 
     return findings
+
+
+def suggest_vip_candidates(
+    headers: Sequence[tuple[str, Optional[datetime]]],
+    *,
+    existing_vips: Iterable[str] = (),
+    existing_ignores: Iterable[str] = (),
+    min_count: int = 2,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Suggest recurring human correspondents as VIP candidates (strictly read-only, 0 tokens).
+
+    Drops automated/bulk senders (noreply, newsletters, notifications) and any sender
+    already covered by ``existing_vips`` or ``existing_ignores``. Never modifies config.
+    """
+    vips = tuple(s.strip().lower() for s in existing_vips if str(s or "").strip())
+    ignores = tuple(s.strip().lower() for s in existing_ignores if str(s or "").strip())
+    counts: dict[str, int] = {}
+    names: dict[str, str] = {}
+
+    for raw_from, _dt in headers:
+        raw_str = str(raw_from or "").strip()
+        if not raw_str:
+            continue
+        display_name, addr = parseaddr(raw_str)
+        email_low = (addr or "").strip().lower()
+        if "@" not in email_low or "." not in email_low.split("@", 1)[-1]:
+            continue
+        combined_low = f"{display_name} {email_low}".lower()
+        if _BULK_SENDER_RE.search(email_low) or _BULK_SENDER_RE.search(combined_low):
+            continue
+        if any(v in email_low or v in combined_low for v in vips):
+            continue
+        if any(ig in email_low or ig in combined_low for ig in ignores):
+            continue
+        counts[email_low] = counts.get(email_low, 0) + 1
+        clean_name = " ".join((display_name or "").replace('"', "").split())
+        if clean_name and (email_low not in names or len(clean_name) > len(names[email_low])):
+            names[email_low] = clean_name[:60]
+
+    ranked = sorted(
+        ((addr, cnt) for addr, cnt in counts.items() if cnt >= max(1, int(min_count))),
+        key=lambda item: (-item[1], item[0]),
+    )[: max(1, int(limit))]
+
+    return [
+        {"email": addr, "name": names.get(addr, ""), "count": cnt}
+        for addr, cnt in ranked
+    ]
 
 
 def _extract_subject_day_months(text: str) -> set[tuple[int, int]]:

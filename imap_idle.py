@@ -6,9 +6,12 @@ Invariants:
 - Zero polling, zero LLM tokens while idle: sleeps on a single TLS socket via
   ``select.select`` (respecting ``SSLSocket.pending()``) and wakes within ~2-5 seconds
   when the IMAP server pushes ``* <N> EXISTS``.
-- Credentials are resolved purely in memory from ``PROACTIVE_IMAP_*`` env vars or
-  ``~/.config/himalaya/config.toml`` (via ``tomllib`` + ``subprocess.run(..., shell=False)``),
-  never logged and never written to disk.
+- Credentials are resolved purely in memory from ``LOOKOUT_IMAP_*`` (or legacy
+  ``PROACTIVE_IMAP_*``) env vars or ``~/.config/himalaya/config.toml`` (via
+  ``tomllib`` + ``subprocess.run(..., shell=False)``), never logged and never written
+  to disk.
+- Sends an optional RFC 2971 IMAP ``ID`` right after login (strictly fail-open so
+  servers without RFC 2971 continue seamlessly).
 - Cleanly stops within <= 2 seconds on ``stop()`` / plugin unload (no leaked threads).
 """
 
@@ -26,7 +29,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-from .config import CommsConfig, MailConfig
+from .config import CommsConfig, MailConfig, resolve_env_value
 
 try:
     import tomllib  # Python 3.11+
@@ -67,11 +70,11 @@ def resolve_imap_credentials(
     """Resolve IMAP TLS credentials strictly in memory from env or Himalaya config."""
     environ = env if env is not None else os.environ
 
-    env_host = str(environ.get(cfg.imap_host_env) or "").strip()
-    env_user = str(environ.get(cfg.imap_user_env) or "").strip()
-    env_pass = str(environ.get(cfg.imap_pass_env) or "").strip()
+    env_host = resolve_env_value(environ, cfg.imap_host_env)
+    env_user = resolve_env_value(environ, cfg.imap_user_env)
+    env_pass = resolve_env_value(environ, cfg.imap_pass_env)
     if env_host and env_user and env_pass:
-        raw_port = str(environ.get("PROACTIVE_IMAP_PORT") or "993").strip()
+        raw_port = resolve_env_value(environ, "LOOKOUT_IMAP_PORT", "PROACTIVE_IMAP_PORT") or "993"
         port = int(raw_port) if raw_port.isdigit() else 993
         return ImapCredentials(host=env_host, port=port, user=env_user, password=env_pass, source="env"), None
 
@@ -81,7 +84,7 @@ def resolve_imap_credentials(
         raw_h = str(environ.get("HIMALAYA_CONFIG") or "").strip()
         cfg_path = Path(raw_h).expanduser() if raw_h else (Path.home() / ".config" / "himalaya" / "config.toml")
     if not cfg_path.is_file():
-        return None, "Neither PROACTIVE_IMAP_* nor ~/.config/himalaya/config.toml found."
+        return None, "Neither LOOKOUT_IMAP_* nor ~/.config/himalaya/config.toml found."
     if tomllib is None:
         return None, "Python >= 3.11 (tomllib) required to read Himalaya config."
     try:
@@ -218,7 +221,7 @@ class ImapIdleWatcher:
             t = threading.Thread(
                 target=self._run_loop,
                 args=(self._stop_event,),
-                name="hermes-proactive-comms-imap-idle",
+                name="hermes-lookout-comms-imap-idle",
                 daemon=True,
             )
             self._thread = t
@@ -299,6 +302,8 @@ class ImapIdleWatcher:
         conn = self._imap_factory(creds.host, creds.port)
         try:
             conn.login(creds.user, creds.password)
+            # Optional RFC 2971 IMAP ID (fail-open for servers that require or ignore client ID)
+            _send_imap_id_safe(conn)
             # CRITICAL: readonly=True sends IMAP EXAMINE — server-enforced read-only!
             status, data = conn.select(folder, readonly=True)
             if status != "OK":
@@ -379,6 +384,40 @@ class ImapIdleWatcher:
             try:
                 conn.logout()
             except Exception:
+                pass
+
+
+def _send_imap_id_safe(conn: Any, *, version: str = "0.4.0") -> bool:
+    """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open)."""
+    if not (hasattr(conn, "_new_tag") and hasattr(conn, "send") and hasattr(conn, "readline")):
+        return False
+    sock = conn.socket() if hasattr(conn, "socket") else None
+    prev_timeout = None
+    try:
+        if sock is not None:
+            prev_timeout = sock.gettimeout()
+            sock.settimeout(5.0)
+        tag = conn._new_tag()
+        tag_bytes = tag if isinstance(tag, bytes) else str(tag).encode("ascii")
+        payload = (
+            tag_bytes
+            + f' ID ("name" "hermes-lookout-comms" "version" "{version}" "vendor" "Hermes Lookout")\r\n'.encode("ascii")
+        )
+        conn.send(payload)
+        for _ in range(20):
+            line = conn.readline()
+            if not line:
+                return False
+            if line.startswith(tag_bytes):
+                return b" OK" in line.upper()
+        return False
+    except Exception:
+        return False
+    finally:
+        if sock is not None and prev_timeout is not None:
+            try:
+                sock.settimeout(prev_timeout)
+            except OSError:
                 pass
 
 

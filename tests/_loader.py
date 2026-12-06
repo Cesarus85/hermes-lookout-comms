@@ -1,4 +1,4 @@
-"""Test helper loading hermes-proactive-comms cleanly as a package."""
+"""Test helper loading hermes-lookout-comms cleanly as a package."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-PKG_NAME = "hermes_proactive_comms_pkg"
+PKG_NAME = "hermes_lookout_comms_pkg"
 
 
 def load_plugin_package():

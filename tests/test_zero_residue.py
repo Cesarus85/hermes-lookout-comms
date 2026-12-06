@@ -1,4 +1,4 @@
-"""End-to-end Zero-Residue verification test for hermes-proactive-comms."""
+"""End-to-end Zero-Residue verification test for hermes-lookout-comms."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ class FakeCommsContext:
         self.settings: dict = {"mode": "shadow"}
         self.commands: dict = {}
         self.cli_commands: dict = {}
+        self.tools: dict = {}
         self.idle_tasks: dict = {}
         self.unload_callbacks: list = []
         self.emitted: list = []
@@ -32,7 +33,7 @@ class FakeCommsContext:
         self.settings[key] = value
 
     def has_plugin(self, plugin_id: str) -> bool:
-        return plugin_id == "hermes-proactive"
+        return plugin_id == "hermes-lookout"
 
     def emit(self, event: str, payload=None) -> int:
         self.emitted.append((event, payload))
@@ -43,6 +44,9 @@ class FakeCommsContext:
 
     def register_cli_command(self, name, help="", setup_fn=None, handler_fn=None, description=""):
         self.cli_commands[name] = (setup_fn, handler_fn)
+
+    def register_tool(self, name, toolset, schema, handler, **kwargs):
+        self.tools[name] = (toolset, schema, handler, kwargs)
 
     def register_idle_task(self, name, fn, *, interval_hours, min_idle_hours=0.5, first_run="defer"):
         self.idle_tasks[name] = (fn, interval_hours, min_idle_hours, first_run)
@@ -55,6 +59,7 @@ class FakeCommsContext:
             cb()
         self.commands.clear()
         self.cli_commands.clear()
+        self.tools.clear()
         self.idle_tasks.clear()
         self.unload_callbacks.clear()
 
@@ -84,10 +89,14 @@ class TestCommsZeroResidue(unittest.TestCase):
                 ctx = FakeCommsContext()
                 pkg.register(ctx)
                 self.assertIn("comms", ctx.commands)
+                self.assertIn("comms_rules", ctx.tools)
                 self.assertIn("comms_scan", ctx.idle_tasks)
                 slash = ctx.commands["comms"]
-                self.assertIn("hermes-proactive-comms", slash("status"))
+                self.assertIn("hermes-lookout-comms", slash("status"))
                 self.assertIn("NONE (strictly read-only", slash("doctor"))
+                tool_res = json.loads(ctx.tools["comms_rules"][2]({"action": "status"}))
+                self.assertTrue(tool_res["ok"])
+                self.assertIn("hermes-lookout-comms", tool_res["message"])
 
                 setup_fn, handler_fn = ctx.cli_commands["comms"]
                 parser = argparse.ArgumentParser()
@@ -95,6 +104,7 @@ class TestCommsZeroResidue(unittest.TestCase):
                 ns = parser.parse_args(["teardown", "--purge"])
                 self.assertEqual(handler_fn(ns), 0)
                 ctx.simulate_unload()
+                self.assertEqual(ctx.tools, {})
 
                 if (home / "plugin-data").is_dir() and not any((home / "plugin-data").iterdir()):
                     (home / "plugin-data").rmdir()

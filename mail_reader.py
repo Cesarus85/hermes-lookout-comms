@@ -19,9 +19,9 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
-from .config import MailConfig
+from .config import MailConfig, resolve_env_value
 
 _EXTRA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 
@@ -52,14 +52,18 @@ def _read_single_account_mail(
     cfg: MailConfig,
     *,
     now: datetime,
-    environ: dict[str, str],
+    environ: Mapping[str, str],
 ) -> tuple[list[MailEnvelope], str, Optional[str]]:
     order: list[str]
     if cfg.backend != "auto":
         order = [cfg.backend]
     else:
         order = []
-        if environ.get(cfg.imap_host_env) and environ.get(cfg.imap_user_env) and environ.get(cfg.imap_pass_env):
+        if (
+            resolve_env_value(environ, cfg.imap_host_env)
+            and resolve_env_value(environ, cfg.imap_user_env)
+            and resolve_env_value(environ, cfg.imap_pass_env)
+        ):
             order.append("imap")
         if find_binary("himalaya"):
             order.append("himalaya")
@@ -67,7 +71,7 @@ def _read_single_account_mail(
             order.append("gog")
 
     if not order:
-        return [], "none", "No email backend configured/found (himalaya, gog, or PROACTIVE_IMAP_*)."
+        return [], "none", "No email backend configured/found (himalaya, gog, or LOOKOUT_IMAP_*)."
 
     last_err: Optional[str] = None
     for backend in order:
@@ -289,12 +293,12 @@ def read_mail_imap(
     cfg: MailConfig,
     *,
     now_dt: Optional[datetime] = None,
-    env: Optional[dict[str, str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> tuple[list[MailEnvelope], Optional[str]]:
     environ = env if env is not None else os.environ
-    host = str(environ.get(cfg.imap_host_env) or "").strip()
-    user = str(environ.get(cfg.imap_user_env) or "").strip()
-    password = str(environ.get(cfg.imap_pass_env) or "").strip()
+    host = resolve_env_value(environ, cfg.imap_host_env)
+    user = resolve_env_value(environ, cfg.imap_user_env)
+    password = resolve_env_value(environ, cfg.imap_pass_env)
     if not (host and user and password):
         return [], f"missing env vars ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
 
@@ -399,3 +403,196 @@ def _parse_mail_date(raw: Any, *, default_tz: Any) -> Optional[datetime]:
         return dt if dt.tzinfo is not None else dt.replace(tzinfo=default_tz)
     except (TypeError, ValueError, IndexError):
         return None
+
+
+# ── Read-only contact warmup header scan (0 LLM tokens, never fetches bodies) ──
+
+
+def parse_himalaya_warmup_headers(
+    raw_json: str,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> list[tuple[str, Optional[datetime]]]:
+    """Parse ``(From, Date)`` pairs from both read & unread Himalaya envelopes."""
+    now = now_dt or datetime.now().astimezone()
+    data = loads_json_tolerant(raw_json, default=[])
+    if not isinstance(data, list):
+        return []
+    out: list[tuple[str, Optional[datetime]]] = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        sender = _format_himalaya_addr(row.get("from"))
+        if not sender:
+            continue
+        dt = _parse_mail_date(row.get("date"), default_tz=now.tzinfo or timezone.utc)
+        out.append((sender, dt))
+    return out
+
+
+def _read_single_account_warmup_headers(
+    cfg: MailConfig,
+    *,
+    limit: int,
+    now: datetime,
+    environ: Mapping[str, str],
+) -> tuple[list[tuple[str, Optional[datetime]]], str, Optional[str]]:
+    order: list[str]
+    if cfg.backend != "auto":
+        order = [cfg.backend]
+    else:
+        order = []
+        if (
+            resolve_env_value(environ, cfg.imap_host_env)
+            and resolve_env_value(environ, cfg.imap_user_env)
+            and resolve_env_value(environ, cfg.imap_pass_env)
+        ):
+            order.append("imap")
+        if find_binary("himalaya"):
+            order.append("himalaya")
+        if find_binary("gog"):
+            order.append("gog")
+
+    if not order:
+        return [], "none", "No email backend configured/found for read-only warmup."
+
+    cap = max(10, min(int(limit), 200))
+    last_err: Optional[str] = None
+    for backend in order:
+        if backend == "himalaya":
+            binary = find_binary("himalaya")
+            if not binary:
+                last_err = "himalaya binary not found"
+                continue
+            cmd = [
+                binary, "envelope", "list",
+                "--folder", cfg.folder,
+                "--page-size", str(cap),
+                "--output", "json",
+                "--quiet",
+            ]
+            if cfg.account:
+                cmd.extend(["--account", cfg.account])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = f"himalaya: {exc}"
+                continue
+            if proc.returncode != 0:
+                last_err = f"himalaya: {(proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()[:180]}"
+                continue
+            return parse_himalaya_warmup_headers(proc.stdout, now_dt=now), "himalaya", None
+
+        if backend == "imap":
+            host = resolve_env_value(environ, cfg.imap_host_env)
+            user = resolve_env_value(environ, cfg.imap_user_env)
+            password = resolve_env_value(environ, cfg.imap_pass_env)
+            if not (host and user and password):
+                last_err = f"imap: missing env vars ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
+                continue
+            conn: Optional[imaplib.IMAP4_SSL] = None
+            try:
+                conn = imaplib.IMAP4_SSL(host, timeout=15)
+                conn.login(user, password)
+                st, _ = conn.select(cfg.folder, readonly=True)
+                if st != "OK":
+                    last_err = f"imap: could not EXAMINE {cfg.folder!r}"
+                    continue
+                st, data = conn.search(None, "ALL")
+                if st != "OK" or not data or not data[0]:
+                    return [], "imap", None
+                msg_ids = data[0].split()[-cap:]
+                headers_out: list[tuple[str, Optional[datetime]]] = []
+                for raw_id in reversed(msg_ids):
+                    fst, fetched = conn.fetch(raw_id, "(BODY.PEEK[HEADER.FIELDS (FROM DATE)])")
+                    if fst != "OK" or not fetched:
+                        continue
+                    raw_bytes = b""
+                    for part in fetched:
+                        if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                            raw_bytes = bytes(part[1])
+                            break
+                    sender, _subj, dt = _parse_rfc822_headers(raw_bytes, default_tz=now.tzinfo or timezone.utc)
+                    if sender:
+                        headers_out.append((sender, dt))
+                return headers_out, "imap", None
+            except Exception as exc:
+                last_err = f"imap: {str(exc)[:180]}"
+                continue
+            finally:
+                if conn is not None:
+                    try:
+                        conn.logout()
+                    except Exception:
+                        pass
+
+        if backend == "gog":
+            binary = find_binary("gog")
+            if not binary:
+                last_err = "gog binary not found"
+                continue
+            cmd = [
+                binary, "gmail", "search", "newer_than:60d",
+                "--max", str(cap),
+                "--json", "--results-only",
+                "--gmail-no-send",
+                "--enable-commands=gmail.search",
+            ]
+            if cfg.account:
+                cmd.extend(["--account", cfg.account])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, check=False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_err = f"gog: {exc}"
+                continue
+            if proc.returncode != 0:
+                last_err = f"gog: {(proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()[:180]}"
+                continue
+            envs = parse_gog_gmail(proc.stdout, now_dt=now)
+            return [(e.sender, e.received_at) for e in envs if e.sender], "gog", None
+
+    return [], order[0], last_err
+
+
+def read_recent_headers_for_warmup(
+    cfg: MailConfig,
+    *,
+    limit: int = 100,
+    now_dt: Optional[datetime] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[list[tuple[str, Optional[datetime]]], str, Optional[str]]:
+    """Strictly read-only ``From`` + ``Date`` header scan for VIP contact warmup.
+
+    NEVER fetches message bodies and NEVER sets ``\\Seen``.
+    """
+    if not cfg.enabled:
+        return [], "disabled", None
+    now = now_dt or datetime.now().astimezone()
+    environ = env if env is not None else os.environ
+    accounts = cfg.effective_accounts()
+    if len(accounts) <= 1:
+        acct = accounts[0] if accounts else ""
+        return _read_single_account_warmup_headers(
+            replace(cfg, account=acct, accounts=()),
+            limit=limit,
+            now=now,
+            environ=environ,
+        )
+
+    all_headers: list[tuple[str, Optional[datetime]]] = []
+    backends: list[str] = []
+    errors: list[str] = []
+    for acct in accounts:
+        items, backend, err = _read_single_account_warmup_headers(
+            replace(cfg, account=acct, accounts=()),
+            limit=limit,
+            now=now,
+            environ=environ,
+        )
+        if backend and backend not in backends:
+            backends.append(backend)
+        if err:
+            errors.append(f"[{acct or 'default'}] {err}")
+        else:
+            all_headers.extend(items)
+    return all_headers, ("+".join(backends) if backends else "none"), ("; ".join(errors) if errors else None)

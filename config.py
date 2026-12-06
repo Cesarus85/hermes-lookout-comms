@@ -1,4 +1,4 @@
-"""Typed configuration for hermes-proactive-comms.
+"""Typed configuration for hermes-lookout-comms.
 
 Defaults to ``shadow`` mode so installing or enabling the plugin never emits
 live notifications until the user explicitly switches to ``active``.
@@ -28,9 +28,9 @@ class MailConfig:
     realtime_idle: bool = False     # RFC 2177 IMAP IDLE (EXAMINE readonly=True)
     vip_senders: Tuple[str, ...] = ()
     ignore_senders: Tuple[str, ...] = ()
-    imap_host_env: str = "PROACTIVE_IMAP_HOST"
-    imap_user_env: str = "PROACTIVE_IMAP_USER"
-    imap_pass_env: str = "PROACTIVE_IMAP_PASSWORD"
+    imap_host_env: str = "LOOKOUT_IMAP_HOST"
+    imap_user_env: str = "LOOKOUT_IMAP_USER"
+    imap_pass_env: str = "LOOKOUT_IMAP_PASSWORD"
 
     def effective_accounts(self) -> Tuple[str, ...]:
         """Return ordered unique account names; ``('',)`` means single default account."""
@@ -54,7 +54,7 @@ class CalendarConfig:
     google_token_path: str = ""     # optional override; default auto-discovers <HERMES_HOME>/google_token.json
     calendar_ids: Tuple[str, ...] = ("primary",)
     ics_paths: Tuple[str, ...] = ()
-    ics_url_env: str = "PROACTIVE_CALENDAR_ICS_URL"
+    ics_url_env: str = "LOOKOUT_CALENDAR_ICS_URL"
     lookahead_hours: int = 48
     min_buffer_minutes: int = 15
 
@@ -79,6 +79,19 @@ class CommsConfig:
     @property
     def is_active(self) -> bool:
         return self.mode == "active"
+
+
+def resolve_env_value(environ: Mapping[str, str], key: str, legacy_key: str = "") -> str:
+    """Read an env var with seamless fallback from ``LOOKOUT_*`` to legacy ``PROACTIVE_*``."""
+    val = str(environ.get(key) or "").strip()
+    if val:
+        return val
+    fallback = legacy_key.strip()
+    if not fallback and key.startswith("LOOKOUT_"):
+        fallback = "PROACTIVE_" + key[len("LOOKOUT_"):]
+    if fallback:
+        return str(environ.get(fallback) or "").strip()
+    return ""
 
 
 def _as_bool(val: Any, default: bool) -> bool:
@@ -154,9 +167,9 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
         realtime_idle=_as_bool(m.get("realtime_idle"), False),
         vip_senders=vips,
         ignore_senders=ignore,
-        imap_host_env=str(m.get("imap_host_env") or "PROACTIVE_IMAP_HOST").strip(),
-        imap_user_env=str(m.get("imap_user_env") or "PROACTIVE_IMAP_USER").strip(),
-        imap_pass_env=str(m.get("imap_pass_env") or "PROACTIVE_IMAP_PASSWORD").strip(),
+        imap_host_env=str(m.get("imap_host_env") or "LOOKOUT_IMAP_HOST").strip(),
+        imap_user_env=str(m.get("imap_user_env") or "LOOKOUT_IMAP_USER").strip(),
+        imap_pass_env=str(m.get("imap_pass_env") or "LOOKOUT_IMAP_PASSWORD").strip(),
     )
 
     c = _as_map(data.get("calendar"))
@@ -172,7 +185,7 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
         google_token_path=str(c.get("google_token_path") or "").strip(),
         calendar_ids=cal_ids,
         ics_paths=ics_paths,
-        ics_url_env=str(c.get("ics_url_env") or "PROACTIVE_CALENDAR_ICS_URL").strip(),
+        ics_url_env=str(c.get("ics_url_env") or "LOOKOUT_CALENDAR_ICS_URL").strip(),
         lookahead_hours=_as_int(c.get("lookahead_hours"), 48, minimum=1, maximum=336),
         min_buffer_minutes=_as_int(c.get("min_buffer_minutes"), 15, minimum=0, maximum=180),
     )

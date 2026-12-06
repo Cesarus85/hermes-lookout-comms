@@ -8,11 +8,11 @@ from datetime import datetime
 import os
 from typing import Any, Callable, Optional
 
-from .analyzer import CommsFinding, analyze_comms
+from .analyzer import CommsFinding, analyze_comms, suggest_vip_candidates
 from .calendar_reader import list_google_calendars, read_upcoming_events, resolve_google_token_path
-from .config import VALID_MODES, CommsConfig
+from .config import VALID_MODES, CommsConfig, resolve_env_value
 from .imap_idle import IdleWatcherSnapshot
-from .mail_reader import find_binary, read_unread_mail
+from .mail_reader import find_binary, read_recent_headers_for_warmup, read_unread_mail
 from .store import CommsStore, format_timestamp
 
 
@@ -43,6 +43,7 @@ class CommsController:
         emit_resolve: Optional[Callable[[dict[str, Any]], int]] = None,
         has_proactive_core: Optional[Callable[[], bool]] = None,
         mail_reader: Callable[..., Any] = read_unread_mail,
+        warmup_reader: Callable[..., Any] = read_recent_headers_for_warmup,
         calendar_reader: Callable[..., Any] = read_upcoming_events,
         calendar_lister: Callable[..., Any] = list_google_calendars,
         now_provider: Optional[Callable[[], datetime]] = None,
@@ -58,6 +59,7 @@ class CommsController:
         self._emit_resolve = emit_resolve
         self._has_proactive_core = has_proactive_core or (lambda: False)
         self._mail_reader = mail_reader
+        self._warmup_reader = warmup_reader
         self._calendar_reader = calendar_reader
         self._calendar_lister = calendar_lister
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
@@ -252,6 +254,8 @@ class CommsController:
             return self._handle_sender_list("vip", tokens[1:])
         if sub == "ignore":
             return self._handle_sender_list("ignore", tokens[1:])
+        if sub == "warmup":
+            return self._handle_warmup(tokens[1:])
         if sub == "realtime":
             return self._handle_realtime(tokens[1:])
         if sub == "calendar":
@@ -486,23 +490,58 @@ class CommsController:
             return f"`on` (connecting…{err})"
         return "`on` (waiting for `shadow`/`active` mode)"
 
+    def _handle_warmup(self, args: list[str]) -> str:
+        cfg = self._get_config().mail
+        if not cfg.enabled:
+            return "Email scanning is currently `off`. Enable it with `/comms mail on` first."
+        limit = 100
+        if args and args[0].isdigit():
+            limit = max(10, min(int(args[0]), 200))
+        headers, backend, err = self._warmup_reader(cfg, limit=limit, now_dt=self._now_provider())
+        if err and not headers:
+            return f"Warmup failed ({backend}): {err}"
+        candidates = suggest_vip_candidates(
+            headers,
+            existing_vips=cfg.vip_senders,
+            existing_ignores=cfg.ignore_senders,
+            min_count=2,
+            limit=10,
+        )
+        if not candidates:
+            note = f"\n*(Note: {err})*" if err else ""
+            return (
+                f"Scanned `{len(headers)}` recent envelope headers (`{backend}`, read-only, 0 LLM tokens) — "
+                f"no new recurring human VIP candidates found (minimum 2 emails, excluding newsletters and existing rules).{note}"
+            )
+        lines = [
+            f"**Suggested VIP Candidates (read-only header warmup, `{len(headers)}` envelopes via `{backend}`):**",
+            "*(Strictly read-only — no bodies fetched, no read flags changed, nothing auto-added.)*",
+        ]
+        for idx, cand in enumerate(candidates, start=1):
+            name_part = f"**{cand['name']}** — " if cand["name"] else ""
+            lines.append(f"{idx}. {name_part}`{cand['email']}` ({cand['count']} emails)")
+        lines.append("Promote any contact with `/comms vip add <email>` (or simply say: \"treat <email> as VIP\").")
+        if err:
+            lines.append(f"*(Partial note: {err})*")
+        return "\n".join(lines)
+
     def _switch_mode(self, new_mode: str) -> str:
         if new_mode not in VALID_MODES:
             return f"Unknown mode `{new_mode}`. Allowed: `off`, `shadow`, `active`."
         self._set_config("mode", new_mode)
         self._trigger_realtime_sync()
         if new_mode == "active":
-            bridge = "connected to `hermes-proactive`" if self._has_proactive_core() else "standalone (`/comms inbox`)"
-            return f"hermes-proactive-comms is now **`active`** ({bridge})."
-        return f"hermes-proactive-comms mode set to: **`{new_mode}`**."
+            bridge = "connected to `hermes-lookout`" if self._has_proactive_core() else "standalone (`/comms inbox`)"
+            return f"hermes-lookout-comms is now **`active`** ({bridge})."
+        return f"hermes-lookout-comms mode set to: **`{new_mode}`**."
 
     def format_status(self) -> str:
         cfg = self._get_config()
-        bridge = "active (`hermes-proactive` loaded)" if self._has_proactive_core() else "standalone"
+        bridge = "active (`hermes-lookout` loaded)" if self._has_proactive_core() else "standalone"
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         cal_ids = ", ".join(cfg.calendar.calendar_ids)
         return "\n".join([
-            f"**hermes-proactive-comms** (profile `{self._profile_name_provider()}`)",
+            f"**hermes-lookout-comms** (profile `{self._profile_name_provider()}`)",
             f"- Mode: `{cfg.mode}` | Event bridge: {bridge}",
             f"- Email (read-only): `{'on' if cfg.mail.enabled else 'off'}` (backend={cfg.mail.backend}, accounts={accts}, vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)})",
             f"- Realtime email (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
@@ -516,7 +555,7 @@ class CommsController:
             "**Read-Only Mail & Calendar Scan complete**",
             f"- Email: checked `{res.mail_count}` unread (`{res.mail_backend}`) | "
             f"Calendar: checked `{res.calendar_count}` events (`{res.calendar_backend}`)",
-            f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-proactive`: `{res.emitted_count}` "
+            f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-lookout`: `{res.emitted_count}` "
             f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}",
         ]
         if res.errors:
@@ -535,7 +574,7 @@ class CommsController:
             if r.get("resolved_at"):
                 sent_tag = " ✓ resolved"
             elif r["emitted"]:
-                sent_tag = " → sent to /proact"
+                sent_tag = " → sent to /lookout"
             else:
                 sent_tag = " (local/shadow only)"
             lines.append(f"- `#{r['id']}` [{r['source']}, {ts}]{sent_tag} **{r['title']}**\n  *Why:* {r['reason']}")
@@ -545,15 +584,18 @@ class CommsController:
         cfg = self._get_config()
         has_him = bool(find_binary("himalaya"))
         has_gog = bool(find_binary("gog"))
-        has_imap = bool(os.environ.get(cfg.mail.imap_host_env) and os.environ.get(cfg.mail.imap_user_env))
-        has_ics_url = bool((os.environ.get(cfg.calendar.ics_url_env) or "").strip())
+        has_imap = bool(
+            resolve_env_value(os.environ, cfg.mail.imap_host_env)
+            and resolve_env_value(os.environ, cfg.mail.imap_user_env)
+        )
+        has_ics_url = bool(resolve_env_value(os.environ, cfg.calendar.ics_url_env))
         has_google_oauth = resolve_google_token_path(cfg.calendar) is not None
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         return "\n".join([
-            f"hermes-proactive-comms doctor (profile: {self._profile_name_provider()})",
+            f"hermes-lookout-comms doctor (profile: {self._profile_name_provider()})",
             f"  mode:                  {cfg.mode}",
             f"  data_dir:              {self._store.data_dir} (isolated plugin-data)",
-            f"  proactive_core_bridge: {'connected' if self._has_proactive_core() else 'standalone (hermes-proactive not loaded)'}",
+            f"  lookout_core_bridge:   {'connected' if self._has_proactive_core() else 'standalone (hermes-lookout not loaded)'}",
             f"  mail_backends_found:   himalaya={has_him} (accounts=[{accts}]), gog={has_gog}, imap_env={has_imap}",
             f"  sender_rules:          vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}",
             f"  cal_backends_found:    google_oauth={has_google_oauth} (ids={list(cfg.calendar.calendar_ids)}), ics_url_env={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
@@ -563,27 +605,28 @@ class CommsController:
 
     def run_teardown(self, *, purge: bool = False) -> str:
         self._store.close()
-        lines = [f"Teardown hermes-proactive-comms for profile `{self._profile_name_provider()}`:"]
+        lines = [f"Teardown hermes-lookout-comms for profile `{self._profile_name_provider()}`:"]
         if purge:
             removed = self._store.purge_data_dir()
             lines.append(
-                "- Isolated data directory `plugin-data/hermes-proactive-comms/` deleted completely."
+                "- Isolated data directory `plugin-data/hermes-lookout-comms/` deleted completely."
                 if removed
                 else "- Data directory was already absent."
             )
         else:
             lines.append("- Data directory kept (pass `--purge` to delete it completely).")
-        lines.append("- Next step if desired: `hermes plugins remove hermes-proactive-comms`")
+        lines.append("- Next step if desired: `hermes plugins remove hermes-lookout-comms`")
         return "\n".join(lines)
 
     def _format_help(self) -> str:
         return "\n".join([
             "**`/comms` Commands (Read-Only Mail & Calendar):**",
             "- `/comms status` — status, backends, accounts, filters & IMAP IDLE",
-            "- `/comms mode <off|shadow|active>` — switch mode (`active` forwards findings to `hermes-proactive`)",
+            "- `/comms mode <off|shadow|active>` — switch mode (`active` forwards findings to `hermes-lookout`)",
             "- `/comms scan` — run a read-only scan immediately",
             "- `/comms inbox [clear]` — view or clear recorded findings",
-            "- `/comms vip [list|add <addr>|remove <addr>|clear]` — VIP senders (always pass through)",
+            "- `/comms warmup [limit]` — read-only header scan suggesting recurring human VIP candidates (0 tokens)",
+            "- `/comms vip [list|add <addr>|remove <addr>|clear]` — VIP senders (always pass through as `[HIGH]`)",
             "- `/comms ignore [list|add <addr>|remove <addr>|clear]` — ignored senders (always dropped)",
             "- `/comms mail <on|off|account <name>|accounts [list|add|remove|clear]>` — manage email accounts",
             "- `/comms calendar <on|off|list|add <id>|remove <id>|discover>` — manage & discover calendars",
@@ -596,10 +639,12 @@ class CommsController:
 
     def setup_cli(self, parser: argparse.ArgumentParser) -> None:
         sub = parser.add_subparsers(dest="comms_cmd")
-        sub.add_parser("status", help="Show hermes-proactive-comms status")
+        sub.add_parser("status", help="Show hermes-lookout-comms status")
         sub.add_parser("doctor", help="Inspect available read-only mail/calendar backends")
         sub.add_parser("scan", help="Run a read-only mail & calendar scan immediately")
         sub.add_parser("inbox", help="Show recorded mail/calendar findings")
+        p_warm = sub.add_parser("warmup", help="Suggest VIP candidates from recent envelope headers (read-only, 0 tokens)")
+        p_warm.add_argument("limit", nargs="?", default="100")
         p_mode = sub.add_parser("mode", help="Switch mode (off | shadow | active)")
         p_mode.add_argument("value", choices=sorted(VALID_MODES))
         p_vip = sub.add_parser("vip", help="Manage VIP senders (list | add | remove | clear)")
@@ -613,7 +658,7 @@ class CommsController:
         p_rt = sub.add_parser("realtime", help="Toggle read-only IMAP IDLE realtime watcher (on | off | status)")
         p_rt.add_argument("value", nargs="?", default="status", choices=["on", "off", "status"])
         p_td = sub.add_parser("teardown", help="Cleanly reset and optionally purge plugin data")
-        p_td.add_argument("--purge", action="store_true", help="Delete plugin-data/hermes-proactive-comms/")
+        p_td.add_argument("--purge", action="store_true", help="Delete plugin-data/hermes-lookout-comms/")
 
     def handle_cli(self, args: argparse.Namespace) -> int:
         cmd = getattr(args, "comms_cmd", None) or "status"
@@ -628,6 +673,9 @@ class CommsController:
             return 0
         if cmd == "inbox":
             print(self.format_inbox())
+            return 0
+        if cmd == "warmup":
+            print(self._handle_warmup([str(getattr(args, "limit", "100"))]))
             return 0
         if cmd == "mode":
             print(self._switch_mode(str(args.value)))

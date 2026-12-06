@@ -1,16 +1,18 @@
-# Declarative Hermes Plugin Pack: Proactivity + Read-Only Mail & Calendar
+# Declarative Hermes Plugin Pack: Hermes Lookout + Read-Only Mail & Calendar
 # Install on any profile or Hermes installation via:
-#   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-proactive-comms/main/hermes-pack-comms.yaml
+#   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout-comms/main/hermes-pack-comms.yaml
 pack_version: 1
-name: hermes-proactivity-comms-pack
-version: "0.4.2"
+name: hermes-lookout-comms-pack
+version: "0.5.0"
 author: "Stefan Maier (Cesarus85)"
 description: >-
-  Complete bundle: cleanly toggleable zero-residue proactivity (hermes-proactive)
-  plus strictly read-only Email & Calendar monitoring with realtime IMAP IDLE
-  (hermes-proactive-comms). Both plugins start safely in shadow mode.
+  Complete Hermes Lookout bundle: cleanly toggleable zero-residue proactive
+  monitor & delivery gate (hermes-lookout) plus strictly read-only Email &
+  Calendar companion with realtime IMAP IDLE, read-only VIP warmup, and
+  natural-language tools (hermes-lookout-comms). Both plugins start safely in
+  shadow mode.
 plugins:
-  - repo: https://github.com/Cesarus85/hermes-proactive
-    ref: "bed8137f8b28835242ba9acc8824b92521f3a203"
-  - repo: https://github.com/Cesarus85/hermes-proactive-comms
-    ref: "5c1fd660084564680514609ef26aceae27b4ee2c"
+  - repo: https://github.com/Cesarus85/hermes-lookout
+    ref: "PENDING_LOOKOUT_SHA"
+  - repo: https://github.com/Cesarus85/hermes-lookout-comms
+    ref: "PENDING_COMMS_SHA"

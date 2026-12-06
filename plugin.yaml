@@ -1,28 +1,32 @@
 manifest_version: 2
-name: hermes-proactive-comms
-version: "0.3.1"
-label: "Hermes Proactive Mail & Calendar"
+name: hermes-lookout-comms
+version: "0.4.0"
+label: "Hermes Lookout Mail & Calendar"
 description: >-
   Strictly read-only Email & Calendar companion plugin for Hermes Agent and
-  hermes-proactive. Scans unread mail envelopes (himalaya, gog --gmail-no-send,
-  or stdlib IMAP PEEK — never marks read or sends) and upcoming calendar events
-  (Google OAuth Calendar v3 GET via google_token.json, stdlib ICS feed/file, or
-  gog calendar read-only) for genuine action items, schedule clashes, and
-  mail-vs-calendar conflicts. Emits findings on the Hermes plugin event bus
-  (hermes-proactive-comms:finding) and starts safely in shadow mode with full
-  zero-residue teardown.
+  hermes-lookout. Scans unread mail envelopes (himalaya, gog --gmail-no-send,
+  or stdlib IMAP PEEK — never marks read or sends), supports near-instant
+  RFC 2177 IMAP IDLE with optional RFC 2971 IMAP ID, read-only contact warmup
+  (/comms warmup), natural-language rule management (comms_rules tool), and
+  upcoming calendar monitoring (Google OAuth Calendar v3 GET, stdlib ICS, or gog).
+  Emits findings & auto-resolves on the Hermes plugin event bus
+  (hermes-lookout-comms:finding / :resolve) and starts safely in shadow mode
+  with full zero-residue teardown.
 author: "Stefan Maier (Cesarus85)"
 license: MIT
 requires_hermes: ">=0.23.0"
 kind: standalone
 tags:
   - proactivity
+  - lookout
   - email
   - calendar
   - read-only
 emits:
   - finding
   - resolve
+provides_tools:
+  - comms_rules
 provides_hooks: []
 config_schema:
   mode:

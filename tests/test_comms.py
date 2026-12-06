@@ -11,8 +11,8 @@ import unittest
 from tests._loader import load_plugin_package
 
 pkg = load_plugin_package()
-from hermes_proactive_comms_pkg.analyzer import analyze_comms
-from hermes_proactive_comms_pkg.calendar_reader import (
+from hermes_lookout_comms_pkg.analyzer import analyze_comms, suggest_vip_candidates
+from hermes_lookout_comms_pkg.calendar_reader import (
     CalendarEvent,
     list_google_calendars,
     parse_gog_events,
@@ -20,17 +20,22 @@ from hermes_proactive_comms_pkg.calendar_reader import (
     read_calendar_google_oauth,
     resolve_google_token_path,
 )
-from hermes_proactive_comms_pkg.commands import CommsController
-from hermes_proactive_comms_pkg.config import CalendarConfig, MailConfig, load_comms_config
-from hermes_proactive_comms_pkg.imap_idle import (
+from hermes_lookout_comms_pkg.commands import CommsController
+from hermes_lookout_comms_pkg.config import CalendarConfig, MailConfig, load_comms_config, resolve_env_value
+from hermes_lookout_comms_pkg.imap_idle import (
     ImapCredentials,
     ImapIdleWatcher,
     MultiImapIdleManager,
     parse_exists_count,
     resolve_imap_credentials,
 )
-from hermes_proactive_comms_pkg.mail_reader import MailEnvelope, parse_himalaya_envelopes
-from hermes_proactive_comms_pkg.store import CommsStore
+from hermes_lookout_comms_pkg.mail_reader import (
+    MailEnvelope,
+    parse_himalaya_envelopes,
+    parse_himalaya_warmup_headers,
+)
+from hermes_lookout_comms_pkg.store import CommsStore
+from hermes_lookout_comms_pkg.tools import build_comms_rules_handler
 
 
 SAMPLE_ICS = """BEGIN:VCALENDAR
@@ -161,7 +166,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertEqual(res1.emitted_count, 0)
             self.assertEqual(len(emitted), 0)
 
-            # Switch to active + clear local dedup -> emits to hermes-proactive!
+            # Switch to active + clear local dedup -> emits to hermes-lookout!
             ctrl.handle_slash("inbox clear")
             self.assertIn("active", ctrl.handle_slash("mode active"))
             res2 = ctrl.run_scan(force=True)
@@ -303,7 +308,10 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
 
             def send(self, data: bytes) -> None:
                 sent_cmds.append(data)
-                if b"IDLE" in data:
+                if b" ID (" in data:
+                    tag = data.split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" OK ID completed\r\n")
+                elif b"IDLE" in data:
                     # Server acknowledges IDLE, sends shrink (ignored), then new mail (* 11 EXISTS)
                     server_sock.sendall(b"+ idling\r\n* 9 EXISTS\r\n* 11 EXISTS\r\n")
                 elif b"DONE" in data:
@@ -354,6 +362,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
 
         self.assertEqual(select_calls[0], ("INBOX", True))  # MUST be EXAMINE readonly=True!
         self.assertGreaterEqual(trigger_count[0], 1)
+        self.assertTrue(any(b'ID ("name" "hermes-lookout-comms"' in c for c in sent_cmds))
         self.assertTrue(any(b"IDLE" in c for c in sent_cmds))
         self.assertTrue(any(b"DONE" in c for c in sent_cmds))
 
@@ -623,7 +632,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
 
     def test_v030_read_unread_mail_multi_account_aggregation_and_partial_error(self):
         from unittest import mock
-        from hermes_proactive_comms_pkg import mail_reader as mr
+        from hermes_lookout_comms_pkg import mail_reader as mr
 
         def _fake_single(cfg: MailConfig, *, now, environ):
             if cfg.account == "personal":
@@ -649,6 +658,198 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertIsNotNone(err2)
             assert err2 is not None
             self.assertIn("[broken]", err2)
+
+    def test_v040_env_fallback_priority_and_rfc2971_imap_id_fail_open(self):
+        import socket
+        import threading
+
+        # 1. LOOKOUT_* takes precedence, PROACTIVE_* acts as seamless legacy fallback
+        legacy_env = {
+            "PROACTIVE_IMAP_HOST": "imap.legacy.example",
+            "PROACTIVE_IMAP_USER": "legacy@example.org",
+            "PROACTIVE_IMAP_PASSWORD": "legacy-pw",
+            "PROACTIVE_IMAP_PORT": "1993",
+            "PROACTIVE_CALENDAR_ICS_URL": "https://legacy.example/cal.ics",
+        }
+        creds_legacy, err = resolve_imap_credentials(MailConfig(), env=legacy_env)
+        self.assertIsNone(err)
+        assert creds_legacy is not None
+        self.assertEqual(creds_legacy.host, "imap.legacy.example")
+        self.assertEqual(creds_legacy.port, 1993)
+        self.assertEqual(
+            resolve_env_value(legacy_env, "LOOKOUT_CALENDAR_ICS_URL"),
+            "https://legacy.example/cal.ics",
+        )
+
+        new_env = dict(legacy_env, LOOKOUT_IMAP_HOST="imap.lookout.example", LOOKOUT_IMAP_PORT="993")
+        creds_new, err2 = resolve_imap_credentials(MailConfig(), env=new_env)
+        self.assertIsNone(err2)
+        assert creds_new is not None
+        self.assertEqual(creds_new.host, "imap.lookout.example")
+        self.assertEqual(creds_new.port, 993)
+
+        # 2. RFC 2971 IMAP ID is fail-open: server returning BAD still enters EXAMINE + IDLE!
+        client_sock, server_sock = socket.socketpair()
+        triggered = threading.Event()
+        sent_cmds: list[bytes] = []
+
+        class _NoIdImap:
+            def __init__(self, _h: str, _p: int) -> None:
+                self._rfile = client_sock.makefile("rb")
+                self._n = 0
+
+            def login(self, _u: str, _pw: str):
+                return ("OK", [b"ok"])
+
+            def select(self, _mb: str = "INBOX", readonly: bool = False):
+                assert readonly is True
+                return ("OK", [b"5"])
+
+            def _new_tag(self) -> bytes:
+                self._n += 1
+                return f"T{self._n:03d}".encode("ascii")
+
+            def socket(self):
+                return client_sock
+
+            def send(self, data: bytes) -> None:
+                sent_cmds.append(data)
+                if b" ID (" in data:
+                    tag = data.split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" BAD Command unrecognized\r\n")
+                elif b"IDLE" in data:
+                    server_sock.sendall(b"+ idling\r\n* 6 EXISTS\r\n")
+                elif b"DONE" in data:
+                    tag = sent_cmds[-2].split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" OK DONE\r\n")
+
+            def readline(self) -> bytes:
+                return self._rfile.readline()
+
+            def noop(self):
+                return ("OK", [b"ok"])
+
+            def logout(self):
+                try:
+                    self._rfile.close()
+                except Exception:
+                    pass
+                return ("BYE", [b"bye"])
+
+        watcher = ImapIdleWatcher(
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, folder="INBOX"),
+            on_new_mail=triggered.set,
+            cred_resolver=lambda _c: (ImapCredentials("imap.example.org", 993, "u", "p", "env"), None),
+            imap_factory=_NoIdImap,
+            debounce_seconds=0.0,
+            poll_slice_seconds=0.1,
+        )
+        try:
+            watcher.start()
+            self.assertTrue(triggered.wait(timeout=3.0), "IMAP IDLE should continue even when ID returns BAD")
+            watcher.stop()
+            if watcher._thread is not None:
+                watcher._thread.join(timeout=2.0)
+        finally:
+            for s in (client_sock, server_sock):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        self.assertTrue(any(b" ID (" in c for c in sent_cmds))
+        self.assertTrue(any(b"IDLE" in c for c in sent_cmds))
+
+    def test_v040_contact_warmup_and_comms_rules_natural_language_tool_and_priority(self):
+        # 1. Warmup parser reads BOTH read and unread envelopes (only From + Date)
+        raw_him = json.dumps([
+            {"id": "1", "from": {"name": "Dr. Alice Clinic", "addr": "office@clinic.example"}, "date": "2026-12-01T09:00:00Z", "flags": ["Seen"]},
+            {"id": "2", "from": {"name": "Dr. Alice Clinic", "addr": "office@clinic.example"}, "date": "2026-12-02T09:00:00Z", "flags": []},
+            {"id": "3", "from": {"name": "Dr. Alice Clinic", "addr": "office@clinic.example"}, "date": "2026-12-03T09:00:00Z", "flags": ["Seen"]},
+            {"id": "4", "from": {"name": "School Office", "addr": "info@school.example"}, "date": "2026-12-01T10:00:00Z", "flags": ["Seen"]},
+            {"id": "5", "from": {"name": "School Office", "addr": "info@school.example"}, "date": "2026-12-02T10:00:00Z", "flags": ["Seen"]},
+            {"id": "6", "from": {"name": "Shop Newsletter", "addr": "noreply@shop.example"}, "date": "2026-12-02T11:00:00Z", "flags": ["Seen"]},
+            {"id": "7", "from": {"name": "Shop Newsletter", "addr": "noreply@shop.example"}, "date": "2026-12-03T11:00:00Z", "flags": ["Seen"]},
+            {"id": "8", "from": {"name": "One-Off", "addr": "once@example.org"}, "date": "2026-12-03T12:00:00Z", "flags": []},
+            {"id": "9", "from": {"name": "Already VIP", "addr": "vip@already.example"}, "date": "2026-12-01T12:00:00Z", "flags": ["Seen"]},
+            {"id": "10", "from": {"name": "Already VIP", "addr": "vip@already.example"}, "date": "2026-12-02T12:00:00Z", "flags": ["Seen"]},
+        ])
+        headers = parse_himalaya_warmup_headers(raw_him, now_dt=self.now)
+        self.assertEqual(len(headers), 10)
+
+        cands = suggest_vip_candidates(
+            headers,
+            existing_vips=("@already.example",),
+            existing_ignores=(),
+            min_count=2,
+            limit=5,
+        )
+        self.assertEqual([c["email"] for c in cands], ["office@clinic.example", "info@school.example"])
+        self.assertEqual(cands[0]["count"], 3)
+
+        # 2. Priority tagging in CommsFinding payloads
+        ev_findings = analyze_comms(
+            mails=[
+                MailEnvelope("v1", "Clinic <office@clinic.example>", "Hello", self.now, True, "himalaya"),
+                MailEnvelope("n1", "Billing <billing@utility.example>", "Invoice #42 due", self.now, True, "himalaya"),
+            ],
+            events=parse_ics_text(SAMPLE_ICS, now_dt=self.now, lookahead_hours=48),
+            vip_senders=("office@clinic.example",),
+            now_dt=self.now,
+        )
+        vip_f = next(f for f in ev_findings if "VIP Mail" in f.title)
+        norm_f = next(f for f in ev_findings if "Invoice #42" in f.title)
+        overlap_f = next(f for f in ev_findings if "Schedule Overlap" in f.title)
+        self.assertEqual(vip_f.to_event_payload()["priority"], "high")
+        self.assertEqual(overlap_f.to_event_payload()["priority"], "high")
+        self.assertEqual(norm_f.to_event_payload()["priority"], "normal")
+
+        # 3. Natural-language comms_rules tool + /comms warmup never auto-adds anything
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommsStore(data_dir=Path(tmp) / "comms")
+            cfg_state: dict = {"mode": "active", "mail": {"vip_senders": ["@already.example"]}}
+
+            def _set_nested(key: str, val):
+                parts = key.split(".")
+                cur = cfg_state
+                for p in parts[:-1]:
+                    cur = cur.setdefault(p, {})
+                cur[parts[-1]] = val
+
+            ctrl = CommsController(
+                store=store,
+                get_config=lambda: load_comms_config(cfg_state),
+                set_config=_set_nested,
+                profile_name_provider=lambda: "personal",
+                warmup_reader=lambda _cfg, **_kw: (headers, "himalaya", None),
+                calendar_lister=lambda _cfg, **_kw: ([{"id": "primary", "summary": "Primary", "primary": "true"}], None),
+                now_provider=lambda: self.now,
+            )
+            handler = build_comms_rules_handler(ctrl)
+
+            res_warm = json.loads(handler({"action": "warmup"}))
+            self.assertTrue(res_warm["ok"])
+            self.assertIn("office@clinic.example", res_warm["message"])
+            self.assertIn("nothing auto-added", res_warm["message"])
+            # Confirm warmup did NOT mutate vip_senders
+            self.assertEqual(load_comms_config(cfg_state).mail.vip_senders, ("@already.example",))
+
+            res_add = json.loads(handler({"action": "vip_add", "value": "office@clinic.example"}))
+            self.assertTrue(res_add["ok"])
+            self.assertIn("office@clinic.example", load_comms_config(cfg_state).mail.vip_senders)
+
+            res_ign = json.loads(handler({"action": "ignore_add", "value": "@promo.example"}))
+            self.assertTrue(res_ign["ok"])
+            self.assertIn("@promo.example", load_comms_config(cfg_state).mail.ignore_senders)
+
+            res_cal = json.loads(handler({"action": "calendar_discover"}))
+            self.assertTrue(res_cal["ok"])
+            self.assertIn("Primary", res_cal["message"])
+
+            res_bad = json.loads(handler({"action": "vip_add"}))
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("value", res_bad["error"])
+            store.close()
 
 
 if __name__ == "__main__":
