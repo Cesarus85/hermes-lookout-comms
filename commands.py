@@ -5,12 +5,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
-import os
 from typing import Any, Callable, Optional
 
 from .analyzer import CommsFinding, analyze_comms_with_stats, suggest_vip_candidates
-from .calendar_reader import list_google_calendars, read_upcoming_events, resolve_google_token_path
-from .config import VALID_MODES, CommsConfig, resolve_env_value
+from .calendar_reader import list_google_calendars, read_upcoming_events
+from .config import VALID_MODES, CommsConfig, resolve_account_env_value, resolve_env_value
 from .imap_idle import IdleWatcherSnapshot
 from .llm_triage import run_stage2_llm_triage
 from .mail_reader import find_binary, read_recent_headers_for_warmup, read_unread_mail
@@ -681,24 +680,26 @@ class CommsController:
         cfg = self._get_config()
         has_him = bool(find_binary("himalaya"))
         has_gog = bool(find_binary("gog"))
+        primary_acct = cfg.mail.effective_accounts()[0]
         has_imap = bool(
-            resolve_env_value(os.environ, cfg.mail.imap_host_env)
-            and resolve_env_value(os.environ, cfg.mail.imap_user_env)
+            resolve_account_env_value(None, cfg.mail.imap_host_env, primary_acct)
+            and resolve_account_env_value(None, cfg.mail.imap_user_env, primary_acct)
+            and resolve_account_env_value(None, cfg.mail.imap_pass_env, primary_acct)
         )
-        has_ics_url = bool(resolve_env_value(os.environ, cfg.calendar.ics_url_env))
-        has_google_oauth = resolve_google_token_path(cfg.calendar) is not None
+        has_ics_url = bool(resolve_env_value(None, cfg.calendar.ics_url_env))
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         return "\n".join([
             f"hermes-lookout-comms doctor (profile: {self._profile_name_provider()})",
             f"  mode:                  {cfg.mode}",
             f"  data_dir:              {self._store.data_dir} (isolated plugin-data)",
             f"  lookout_core_bridge:   {'connected' if self._has_proactive_core() else 'standalone (hermes-lookout not loaded)'}",
-            f"  mail_backends_found:   himalaya={has_him} (accounts=[{accts}]), gog={has_gog}, imap_env={has_imap}",
+            f"  mail_backends_found:   imap_secrets={has_imap}, himalaya={has_him} (accounts=[{accts}]), gog={has_gog}",
             f"  sender_rules:          vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}",
             f"  ai_header_triage:      {'on' if cfg.mail.llm_triage else 'off'} (headers-only From+Subject, max={cfg.mail.max_llm_triage_per_scan}/scan, cached={self._store.count_triage_cache()}, ctx.llm={'ready' if self._has_llm_provider() else 'unavailable'})",
-            f"  cal_backends_found:    google_oauth={has_google_oauth} (ids={list(cfg.calendar.calendar_ids)}), ics_url_env={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
+            f"  cal_backends_found:    google_oauth=hermes-managed (`hermes auth add hermes-lookout-comms:google-calendar`, ids={list(cfg.calendar.calendar_ids)}), ics_url_secret={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
             f"  write_permissions:     NONE (strictly read-only: never sends mail, never sets \\Seen, never edits events)",
-            f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json, google_token.json untouched)",
+            f"  credentials_boundary:  Hermes secret_scope & managed oauth only (zero direct token/keychain/config file reads)",
+            f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json, auth.json untouched)",
         ])
 
     def run_teardown(self, *, purge: bool = False) -> str:

@@ -13,12 +13,13 @@ from tests._loader import load_plugin_package
 pkg = load_plugin_package()
 from hermes_lookout_comms_pkg.analyzer import analyze_comms, analyze_comms_with_stats, suggest_vip_candidates
 from hermes_lookout_comms_pkg.calendar_reader import (
+    GOOGLE_OAUTH_PROVIDER_ID,
     CalendarEvent,
     list_google_calendars,
     parse_gog_events,
     parse_ics_text,
     read_calendar_google_oauth,
-    resolve_google_token_path,
+    read_upcoming_events,
 )
 from hermes_lookout_comms_pkg.commands import CommsController
 from hermes_lookout_comms_pkg.config import CalendarConfig, MailConfig, load_comms_config, resolve_env_value
@@ -192,97 +193,95 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertEqual(cfg_state["interval_hours"], 0.5)
             store.close()
 
-    def test_google_oauth_calendar_refresh_in_memory_and_strict_get(self):
+    def test_google_oauth_calendar_uses_hermes_credentialed_provider_request_get_only(self):
+        from types import SimpleNamespace
+
+        seen_requests: list[tuple[str, str, str]] = []
+
+        def _fake_provider_request(provider: str, method: str, url: str, **_kw):
+            seen_requests.append((provider, method, url))
+            body = json.dumps({
+                "items": [
+                    {
+                        "id": "g-ev-1",
+                        "summary": "Kinder Training",
+                        "location": "Sportplatz",
+                        "start": {"dateTime": "2026-12-03T17:15:00Z"},
+                        "end": {"dateTime": "2026-12-03T18:30:00Z"},
+                    }
+                ]
+            }).encode("utf-8")
+            return SimpleNamespace(status_code=200, headers={}, content=body)
+
+        cfg = CalendarConfig(backend="google_oauth", lookahead_hours=48)
+        events, err = read_calendar_google_oauth(cfg, now_dt=self.now, request_fn=_fake_provider_request)
+        self.assertIsNone(err)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].title, "Kinder Training")
+        self.assertEqual(events[0].source_backend, "google_oauth")
+        # Strictly Hermes managed OAuth provider ID + HTTP GET only (zero token file reads, zero refresh POSTs!)
+        self.assertEqual(len(seen_requests), 1)
+        self.assertEqual(seen_requests[0][0], GOOGLE_OAUTH_PROVIDER_ID)
+        self.assertEqual(seen_requests[0][1], "GET")
+        self.assertIn("https://www.googleapis.com/calendar/v3/calendars/primary/events?", seen_requests[0][2])
+
+        # ProviderNotSignedIn returns actionable Hermes auth add guidance and allows auto-fallback to ICS
+        class ProviderNotSignedIn(Exception):
+            pass
+
+        def _not_signed_in(*_a, **_kw):
+            raise ProviderNotSignedIn("not signed in")
+
+        evs_unauth, err_unauth = read_calendar_google_oauth(cfg, now_dt=self.now, request_fn=_not_signed_in)
+        self.assertEqual(evs_unauth, [])
+        self.assertIsNotNone(err_unauth)
+        assert err_unauth is not None
+        self.assertIn("hermes auth add hermes-lookout-comms:google-calendar", err_unauth)
+
+        # In backend="auto", unsigned google_oauth falls through cleanly to local ICS!
         with tempfile.TemporaryDirectory() as tmp:
-            hermes_home = Path(tmp)
-            token_file = hermes_home / "google_token.json"
-            original_payload = json.dumps({
-                "token": "expired-token",
-                "refresh_token": "r-tok",
-                "client_id": "cid",
-                "client_secret": "csec",
-                "token_uri": "https://oauth2.googleapis.com/token",
-                "expiry": "2026-12-01T00:00:00Z",
-                "scopes": ["https://www.googleapis.com/auth/calendar"],
-            })
-            token_file.write_text(original_payload, encoding="utf-8")
-
-            seen_requests: list[tuple[str, str, str]] = []
-
-            class _FakeResp:
-                def __init__(self, body: str) -> None:
-                    self._body = body.encode("utf-8")
-
-                def read(self, _n: int = -1) -> bytes:
-                    return self._body
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *_a):
-                    return False
-
-            def _fake_opener(req, timeout=15):
-                url = req.full_url
-                method = req.get_method()
-                auth = req.get_header("Authorization") or ""
-                seen_requests.append((method, url, auth))
-                if "oauth2.googleapis.com/token" in url:
-                    return _FakeResp(json.dumps({"access_token": "fresh-tok", "expires_in": 3600}))
-                return _FakeResp(json.dumps({
-                    "items": [
-                        {
-                            "id": "g-ev-1",
-                            "summary": "Kinder Training",
-                            "location": "Sportplatz",
-                            "start": {"dateTime": "2026-12-03T17:15:00Z"},
-                            "end": {"dateTime": "2026-12-03T18:30:00Z"},
-                        }
-                    ]
-                }))
-
-            cfg = CalendarConfig(backend="google_oauth", lookahead_hours=48)
-            env = {"HERMES_HOME": str(hermes_home)}
-            self.assertEqual(resolve_google_token_path(cfg, env=env), token_file)
-
-            events, err = read_calendar_google_oauth(cfg, now_dt=self.now, env=env, opener=_fake_opener)
-            self.assertIsNone(err)
-            self.assertEqual(len(events), 1)
-            self.assertEqual(events[0].title, "Kinder Training")
-            self.assertEqual(events[0].source_backend, "google_oauth")
-            # Token refresh POST + strictly GET for calendar events
-            self.assertEqual(len(seen_requests), 2)
-            self.assertEqual(seen_requests[0][0], "POST")
-            self.assertEqual(seen_requests[1][0], "GET")
-            self.assertEqual(seen_requests[1][2], "Bearer fresh-tok")
-            # Zero-residue: google_token.json on disk is byte-identical!
-            self.assertEqual(token_file.read_text(encoding="utf-8"), original_payload)
+            ics_file = Path(tmp) / "cal.ics"
+            ics_file.write_text(SAMPLE_ICS, encoding="utf-8")
+            auto_evs, backend, auto_err = read_upcoming_events(
+                CalendarConfig(backend="auto", ics_paths=(str(ics_file),), lookahead_hours=48),
+                now_dt=self.now,
+                env={},
+                request_fn=_not_signed_in,
+            )
+            self.assertIsNone(auto_err)
+            self.assertEqual(backend, "ics")
+            self.assertEqual(len(auto_evs), 2)
 
     def test_v020_imap_idle_credentials_and_readonly_examine_push(self):
         import socket
         import threading
 
-        # 1. Credential resolution from Himalaya TOML (via auth.cmd mock)
-        with tempfile.TemporaryDirectory() as tmp:
-            hcfg = Path(tmp) / "config.toml"
-            hcfg.write_text(
-                '[accounts.gmail]\nemail = "user@gmail.com"\n'
-                '[accounts.gmail.backend]\ntype = "imap"\nhost = "imap.gmail.com"\nport = 993\n'
-                'login = "user@gmail.com"\n[accounts.gmail.backend.auth]\ntype = "password"\ncmd = "echo secret-pw"\n',
-                encoding="utf-8",
-            )
-            creds, err = resolve_imap_credentials(
-                MailConfig(account="gmail", realtime_idle=True),
-                env={},
-                himalaya_config_path=hcfg,
-                command_runner=lambda argv: (0, "mock-app-pw\n", ""),
-            )
-            self.assertIsNone(err)
-            assert creds is not None
-            self.assertEqual(creds.host, "imap.gmail.com")
-            self.assertEqual(creds.user, "user@gmail.com")
-            self.assertEqual(creds.password, "mock-app-pw")
-            self.assertEqual(creds.source, "himalaya:gmail")
+        # 1. Credential resolution strictly via profile-scoped env/secret_scope (including per-account overrides!)
+        creds, err = resolve_imap_credentials(
+            MailConfig(account="work", realtime_idle=True),
+            env={
+                "LOOKOUT_IMAP_HOST": "imap.default.example",
+                "LOOKOUT_IMAP_USER": "default@example.org",
+                "LOOKOUT_IMAP_PASSWORD": "default-pw",
+                "LOOKOUT_IMAP_HOST_WORK": "imap.work.example",
+                "LOOKOUT_IMAP_USER_WORK": "me@work.example",
+                "LOOKOUT_IMAP_PASSWORD_WORK": "work-app-pw",
+                "LOOKOUT_IMAP_PORT_WORK": "1993",
+            },
+        )
+        self.assertIsNone(err)
+        assert creds is not None
+        self.assertEqual(creds.host, "imap.work.example")
+        self.assertEqual(creds.port, 1993)
+        self.assertEqual(creds.user, "me@work.example")
+        self.assertEqual(creds.password, "work-app-pw")
+        self.assertEqual(creds.source, "env:work")
+
+        missing_creds, missing_err = resolve_imap_credentials(MailConfig(realtime_idle=True), env={})
+        self.assertIsNone(missing_creds)
+        self.assertIsNotNone(missing_err)
+        assert missing_err is not None
+        self.assertIn("LOOKOUT_IMAP_HOST", missing_err)
 
         # 2. Live RFC 2177 IDLE loop over real socketpair
         self.assertEqual(parse_exists_count(b"* 42 EXISTS\r\n"), 42)
@@ -538,51 +537,35 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
         self.assertTrue(findings[0].title.startswith("[personal] Important Mail:"))
         self.assertTrue(findings[1].title.startswith("[work] Important Mail:"))
 
-        # 2. /comms mail accounts & /comms calendar discover/add/remove + read-only GET check
+        # 2. /comms mail accounts & /comms calendar discover/add/remove + read-only GET check via Hermes OAuth
+        from types import SimpleNamespace
+
         with tempfile.TemporaryDirectory() as tmp:
             hermes_home = Path(tmp)
-            token_file = hermes_home / "google_token.json"
-            token_payload = json.dumps({
-                "token": "valid-tok",
-                "expiry": "2026-12-10T00:00:00Z",
-                "scopes": ["https://www.googleapis.com/auth/calendar"],
-            })
-            token_file.write_text(token_payload, encoding="utf-8")
+            seen_methods: list[tuple[str, str, str]] = []
 
-            seen_methods: list[tuple[str, str]] = []
-
-            class _FakeResp:
-                def __init__(self, body: str) -> None:
-                    self._body = body.encode("utf-8")
-                def read(self, _n: int = -1) -> bytes:
-                    return self._body
-                def __enter__(self):
-                    return self
-                def __exit__(self, *_a):
-                    return False
-
-            def _fake_opener(req, timeout=15):
-                seen_methods.append((req.get_method(), req.full_url))
-                return _FakeResp(json.dumps({
+            def _fake_provider_request(provider: str, method: str, url: str, **_kw):
+                seen_methods.append((provider, method, url))
+                body = json.dumps({
                     "items": [
                         {"id": "alice@example.org", "summary": "Alice", "primary": True, "accessRole": "owner"},
                         {"id": "family123@group.calendar.google.com", "summary": "Family Calendar", "accessRole": "writer"},
                     ]
-                }))
+                }).encode("utf-8")
+                return SimpleNamespace(status_code=200, headers={}, content=body)
 
             cals, err = list_google_calendars(
                 CalendarConfig(backend="google_oauth"),
                 now_dt=self.now,
-                env={"HERMES_HOME": str(hermes_home)},
-                opener=_fake_opener,
+                request_fn=_fake_provider_request,
             )
             self.assertIsNone(err)
             self.assertEqual(len(cals), 2)
             self.assertEqual(cals[0]["primary"], "true")
             self.assertEqual(cals[1]["summary"], "Family Calendar")
-            self.assertEqual(seen_methods[0][0], "GET")
-            self.assertIn("/users/me/calendarList", seen_methods[0][1])
-            self.assertEqual(token_file.read_text(encoding="utf-8"), token_payload)
+            self.assertEqual(seen_methods[0][0], GOOGLE_OAUTH_PROVIDER_ID)
+            self.assertEqual(seen_methods[0][1], "GET")
+            self.assertIn("/users/me/calendarList", seen_methods[0][2])
 
             store = CommsStore(data_dir=hermes_home / "comms")
             cfg_state: dict = {"mode": "active", "mail": {"account": "personal"}, "calendar": {"calendar_ids": ["primary"]}}
@@ -599,7 +582,7 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
                 get_config=lambda: load_comms_config(cfg_state),
                 set_config=_set_nested,
                 profile_name_provider=lambda: "personal",
-                calendar_lister=lambda cfg, **kw: list_google_calendars(cfg, env={"HERMES_HOME": str(hermes_home)}, opener=_fake_opener, **kw),
+                calendar_lister=lambda cfg, **kw: list_google_calendars(cfg, request_fn=_fake_provider_request, **kw),
                 now_provider=lambda: self.now,
             )
             # Adding a second account carries over existing "personal"!

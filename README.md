@@ -12,8 +12,9 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
   - **Never sends, drafts, deletes, or moves emails.**
   - **Never sets the `\Seen` flag** — uses `IMAP EXAMINE INBOX` (server-enforced read-only), `IMAP BODY.PEEK`, `himalaya envelope list`, and `gog --gmail-no-send --enable-commands=gmail.search`.
   - **Never reads email bodies** — even when optional Stage 2 AI triage is enabled, **only** sanitized `From` and `Subject` headers are ever inspected.
-  - **Never creates, edits, or deletes calendar events** — `google_oauth` performs strictly HTTP `GET` requests and keeps OAuth token refreshes purely in RAM (never rewriting `google_token.json`).
-- **Zero-residue & profile-isolated:** Never touches `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, `google_token.json`, or unrelated `config.yaml` keys. All plugin state (dedup ledger + Stage 2 triage cache) lives solely in `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db`.
+  - **Never creates, edits, or deletes calendar events** — `google_oauth` uses Hermes's official managed `oauth:` grant (`calendar.readonly` scope via `credentialed_provider_request`, strictly HTTP `GET`).
+- **Hermes-native credentials boundary:** All secrets (`LOOKOUT_IMAP_*`, `LOOKOUT_CALENDAR_ICS_URL`) are resolved strictly through Hermes's profile-scoped `agent.secret_scope.get_secret`, and Google Calendar OAuth is stored and refreshed exclusively by Hermes (`hermes auth add hermes-lookout-comms:google-calendar`). This plugin never reads `.env` files, `auth.json`, third-party CLI configs, keychains, or token files directly.
+- **Zero-residue & profile-isolated:** Never touches `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, `auth.json`, or unrelated `config.yaml` keys. All plugin state (dedup ledger + Stage 2 triage cache) lives solely in `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db`.
 - **Zero external Python dependencies:** 100% Python standard library. Passes `hermes plugins validate` with `security scan — safe`, `no core override`, `runs in the plugin host`, and verified `declared tools`.
 - **Safe defaults:** Starts in `shadow` mode (local preview only) with Stage 2 AI triage **`off`** (`0` LLM tokens out of the box).
 
@@ -122,19 +123,23 @@ Because `hermes-lookout-comms` is **strictly read-only by design**, it never sen
 ## Supported Backends (macOS & Linux)
 
 ### Email (`mail.backend: auto | himalaya | gog | imap` + optional Realtime `IMAP IDLE`)
-- **Realtime Mode (`/comms realtime on`, RFC 2177 `IMAP IDLE` + fail-open RFC 2971 `IMAP ID`):** Keeps a single sleeping TLS connection open using **`EXAMINE INBOX`** (read-only enforced by the IMAP server). Built for long-lived stability behind home routers/NATs and across sleep/wake cycles: enables OS-level TCP Keepalive (`SO_KEEPALIVE`), uses non-poisoning `select.select` + `SSLSocket.pending()` waiting (safe across Python 3.11–3.14+), renews every 8 minutes via read-only `EXAMINE` with strictly monotonic **`UIDNEXT`** verification (so delete-then-receive sequences, `DONE` races, slow scans, or brief reconnects never miss an email), sends fail-open RFC 2971 client `ID`, uses **0 polling and 0 LLM tokens while idle**, and reacts within ~2–5 seconds when a new email arrives. Works with any standard IMAP provider (Gmail, Fastmail, iCloud, GMX, Posteo, Proton Bridge, Office 365 with IMAP, self-hosted Dovecot/Cyrus) via either `LOOKOUT_IMAP_*` env vars (with seamless fallback to legacy `PROACTIVE_IMAP_*`) or existing `himalaya` accounts.
-- **`imap` *(recommended for headless Linux servers — zero extra CLI tools)*:** Pure Python stdlib `imaplib.IMAP4_SSL` + `BODY.PEEK`. Credentials are read solely from `<HERMES_HOME>/.env`:
+- **Realtime Mode (`/comms realtime on`, RFC 2177 `IMAP IDLE` + fail-open RFC 2971 `IMAP ID`):** Keeps a single sleeping TLS connection open using **`EXAMINE INBOX`** (read-only enforced by the IMAP server). Built for long-lived stability behind home routers/NATs and across sleep/wake cycles: enables OS-level TCP Keepalive (`SO_KEEPALIVE`), uses non-poisoning `select.select` + `SSLSocket.pending()` waiting (safe across Python 3.11–3.14+), renews every 8 minutes via read-only `EXAMINE` with strictly monotonic **`UIDNEXT`** verification (so delete-then-receive sequences, `DONE` races, slow scans, or brief reconnects never miss an email), sends fail-open RFC 2971 client `ID`, uses **0 polling and 0 LLM tokens while idle**, and reacts within ~2–5 seconds when a new email arrives. Works with any standard IMAP provider (Gmail, Fastmail, iCloud, GMX, Posteo, Proton Bridge, Office 365 with IMAP, self-hosted Dovecot/Cyrus) via Hermes profile secrets (`LOOKOUT_IMAP_*`, plus optional per-account `LOOKOUT_IMAP_*_<ACCOUNT>` overrides and legacy `PROACTIVE_IMAP_*` fallback).
+- **`imap` *(recommended for macOS & headless Linux — zero extra CLI tools)*:** Pure Python stdlib `imaplib.IMAP4_SSL` + `BODY.PEEK`. Configure credentials in your Hermes profile secrets (resolved strictly via `agent.secret_scope.get_secret`):
   ```dotenv
   LOOKOUT_IMAP_HOST=imap.example.com
   LOOKOUT_IMAP_USER=you@example.com
   LOOKOUT_IMAP_PASSWORD=your-app-password
   ```
-- **`himalaya`:** Uses `himalaya envelope list --output json --quiet`. Supports a single account (`/comms mail account <name>`) or **multiple accounts in parallel** (`/comms mail accounts add <name>`, including one `IMAP IDLE` watcher per account and `[account]` tags on findings).
+- **`himalaya`:** Uses `himalaya envelope list --output json --quiet`. Supports a single account (`/comms mail account <name>`) or **multiple accounts in parallel** (`/comms mail accounts add <name>`, adding `[account]` tags on findings).
 - **`gog`:** Uses `gog gmail search --gmail-no-send --enable-commands=gmail.search`.
 
 ### Calendar (`calendar.backend: auto | google_oauth | ics | gog`)
-- **`google_oauth`:** Auto-discovers `<HERMES_HOME>/google_token.json` (e.g. from the `google-workspace` skill), refreshes expired access tokens strictly in memory, and reads events via HTTP `GET` only. Supports **multiple calendars** and built-in read-only auto-discovery (`/comms calendar discover`) for shared Family or Team calendars.
-- **`ics` *(works anywhere with zero OAuth setup)*:** Pure-stdlib RFC 5545 parser for local `.ics` files or a private read-only `https://` ICS URL in `<HERMES_HOME>/.env` (Google Calendar secret ICS link, iCloud, Nextcloud, Outlook):
+- **`google_oauth` *(Hermes-managed OAuth, strictly `calendar.readonly`)*:** Declared under `oauth:` in `plugin.yaml` and executed via Hermes's official `credentialed_provider_request("google-calendar", "GET", ...)`. Hermes signs in, stores, and refreshes the grant in `auth.json` — this plugin never receives or holds any OAuth token. Set your Google Cloud OAuth client ID/secret in Hermes profile secrets (`LOOKOUT_GOOGLE_CLIENT_ID`, `LOOKOUT_GOOGLE_CLIENT_SECRET`) and sign in once:
+  ```bash
+  hermes auth add hermes-lookout-comms:google-calendar
+  ```
+  Supports **multiple calendars** and built-in read-only auto-discovery (`/comms calendar discover`) for shared Family or Team calendars.
+- **`ics` *(works anywhere with zero OAuth setup)*:** Pure-stdlib RFC 5545 parser for local `.ics` files or a private read-only `https://` ICS URL in Hermes profile secrets (Google Calendar secret ICS link, iCloud, Nextcloud, Outlook):
   ```dotenv
   LOOKOUT_CALENDAR_ICS_URL="https://calendar.google.com/calendar/ical/..."
   ```
@@ -190,8 +195,9 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 
 | Surface | Scope & Guarantees |
 | --- | --- |
-| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout-comms` inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, or `google_token.json`. |
-| **External permissions** | **Strictly read-only:** `IMAP EXAMINE INBOX` / `BODY.PEEK`, `himalaya envelope list`, `gog --gmail-no-send`, HTTP `GET` to Google Calendar v3 or configured `.ics` URLs. Never fetches email bodies, never sets `\Seen`, never sends mail, never edits calendar events. |
+| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout-comms` inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, or `auth.json`. |
+| **Credentials boundary** | Resolves `LOOKOUT_IMAP_*` and `LOOKOUT_CALENDAR_ICS_URL` strictly via Hermes's profile-scoped `agent.secret_scope.get_secret`. Google Calendar OAuth uses Hermes's managed `oauth:` grant (`credentialed_provider_request`, `calendar.readonly` scope). Never reads `.env`, `auth.json`, third-party CLI configs, keychains, or token files directly. |
+| **External permissions** | **Strictly read-only:** `IMAP EXAMINE INBOX` / `BODY.PEEK`, `himalaya envelope list`, `gog --gmail-no-send`, HTTP `GET` to Google Calendar v3 (`www.googleapis.com`) or configured `https://` `.ics` URLs. Never fetches email bodies, never sets `\Seen`, never sends mail, never edits calendar events. |
 | **Optional Stage 2 AI triage** | **Off by default (`0` tokens).** When opted in (`/comms triage on`), sends **only** sanitized `From` + `Subject` headers of remaining ambiguous human emails through Hermes's host-owned `ctx.llm` facade (cached 30 days in `comms.db`, bounded per-scan cap, fail-open). |
 | **Clean removal** | `hermes comms teardown --purge` deletes `plugin-data/hermes-lookout-comms/` completely. |
 

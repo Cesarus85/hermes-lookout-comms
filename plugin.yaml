@@ -1,18 +1,18 @@
 manifest_version: 2
 name: hermes-lookout-comms
-version: "0.5.1"
+version: "0.6.0"
 label: "Hermes Lookout Mail & Calendar"
 description: >-
   Strictly read-only Email & Calendar companion plugin for Hermes Agent and
-  hermes-lookout. Scans unread mail envelopes (himalaya, gog --gmail-no-send,
-  or stdlib IMAP PEEK — never marks read or sends), supports near-instant
-  RFC 2177 IMAP IDLE with optional RFC 2971 IMAP ID, optional opt-in Stage 2
-  AI header triage (From + Subject only, cached, default off), read-only contact
-  warmup (/comms warmup), natural-language rule management (comms_rules tool),
-  and upcoming calendar monitoring (Google OAuth Calendar v3 GET, stdlib ICS, or
-  gog). Emits findings & auto-resolves on the Hermes plugin event bus
-  (hermes-lookout-comms:finding / :resolve) and starts safely in shadow mode
-  with full zero-residue teardown.
+  hermes-lookout. Scans unread mail envelopes (stdlib IMAP PEEK, himalaya, or
+  gog --gmail-no-send — never marks read or sends), supports production-hardened
+  RFC 2177 IMAP IDLE (EXAMINE readonly, TCP keepalive, UIDNEXT sync, RFC 2971 ID),
+  optional opt-in Stage 2 AI header triage (From + Subject only, cached, default
+  off), read-only contact warmup (/comms warmup), natural-language rule management
+  (comms_rules tool), and upcoming calendar monitoring (Hermes-managed Google
+  Calendar OAuth read-only GET, stdlib ICS, or gog). Emits findings & auto-resolves
+  on the Hermes plugin event bus (hermes-lookout-comms:finding / :resolve) and
+  starts safely in shadow mode with full zero-residue teardown.
 author: "Stefan Maier (Cesarus85)"
 license: MIT
 requires_hermes: ">=0.23.0"
@@ -29,6 +29,27 @@ emits:
 provides_tools:
   - comms_rules
 provides_hooks: []
+optional_env:
+  - LOOKOUT_IMAP_HOST
+  - LOOKOUT_IMAP_PORT
+  - LOOKOUT_IMAP_USER
+  - LOOKOUT_IMAP_PASSWORD
+  - LOOKOUT_CALENDAR_ICS_URL
+  - LOOKOUT_GOOGLE_CLIENT_ID
+  - LOOKOUT_GOOGLE_CLIENT_SECRET
+oauth:
+  - id: google-calendar
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    scopes:
+      - https://www.googleapis.com/auth/calendar.readonly
+    client_id_env: LOOKOUT_GOOGLE_CLIENT_ID
+    client_secret_env: LOOKOUT_GOOGLE_CLIENT_SECRET
+    hosts:
+      - www.googleapis.com
+    authorize_params:
+      access_type: offline
+      prompt: consent
 config_schema:
   mode:
     type: string
@@ -40,7 +61,7 @@ config_schema:
     description: "Background scan cadence in hours (>= 0.25, e.g. 0.5 = 30 min)"
   mail:
     type: object
-    description: "Read-only mail settings (enabled, backend: auto|himalaya|gog|imap, account, accounts, folder, lookback_hours, realtime_idle, llm_triage [default false], max_llm_triage_per_scan [1..20, default 5], vip_senders, ignore_senders)."
+    description: "Read-only mail settings (enabled, backend: auto|imap|himalaya|gog, account, accounts, folder, lookback_hours, realtime_idle, llm_triage [default false], max_llm_triage_per_scan [1..20, default 5], vip_senders, ignore_senders)."
   calendar:
     type: object
-    description: "Read-only calendar settings (enabled, backend: auto|google_oauth|ics|gog, google_token_path, calendar_ids, ics_paths, lookahead_hours, min_buffer_minutes)."
+    description: "Read-only calendar settings (enabled, backend: auto|google_oauth|ics|gog, calendar_ids, ics_paths, lookahead_hours, min_buffer_minutes)."

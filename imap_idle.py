@@ -17,9 +17,11 @@ Production reliability invariants:
   - Tracks strictly monotonic ``UIDNEXT`` across renewals, post-scan checks, and
     reconnects so delete-then-receive sequences or brief network drops never swallow mail.
   - Inspects untagged ``EXISTS`` / ``EXPUNGE`` lines during ``IDLE`` entry AND ``DONE`` drain.
-- Credentials are resolved purely in memory from ``LOOKOUT_IMAP_*`` (or legacy
-  ``PROACTIVE_IMAP_*``) env vars or ``~/.config/himalaya/config.toml``, never logged
-  and never written to disk.
+- Credentials are resolved strictly through Hermes's profile-scoped
+  ``agent.secret_scope.get_secret`` (``LOOKOUT_IMAP_HOST``, ``LOOKOUT_IMAP_USER``,
+  ``LOOKOUT_IMAP_PASSWORD``, optional ``LOOKOUT_IMAP_PORT`` or per-account
+  ``LOOKOUT_IMAP_*_<ACCOUNT>``), never reading third-party CLI configs or keychains,
+  never logged and never written to disk.
 - Cleanly stops within <= 2 seconds on ``stop()`` / plugin unload (no leaked threads or FDs).
 """
 
@@ -28,24 +30,15 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import imaplib
 import logging
-import os
-from pathlib import Path
 import re
 import select
-import shlex
 import socket
 import ssl
-import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-from .config import CommsConfig, MailConfig, resolve_env_value
-
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover
-    tomllib = None  # type: ignore[assignment]
+from .config import CommsConfig, MailConfig, resolve_account_env_value
 
 logger = logging.getLogger("hermes_lookout_comms.imap_idle")
 
@@ -82,109 +75,30 @@ def resolve_imap_credentials(
     cfg: MailConfig,
     *,
     env: Optional[Mapping[str, str]] = None,
-    himalaya_config_path: Optional[Path] = None,
-    command_runner: Optional[Callable[[list[str]], tuple[int, str, str]]] = None,
 ) -> tuple[Optional[ImapCredentials], Optional[str]]:
-    """Resolve IMAP TLS credentials strictly in memory from env or Himalaya config."""
-    environ = env if env is not None else os.environ
+    """Resolve IMAP TLS credentials strictly via Hermes's profile-scoped ``secret_scope``.
 
-    env_host = resolve_env_value(environ, cfg.imap_host_env)
-    env_user = resolve_env_value(environ, cfg.imap_user_env)
-    env_pass = resolve_env_value(environ, cfg.imap_pass_env)
+    Reads ``LOOKOUT_IMAP_HOST``, ``LOOKOUT_IMAP_USER``, ``LOOKOUT_IMAP_PASSWORD`` (and
+    optional ``LOOKOUT_IMAP_PORT``, with per-account ``_<ACCOUNT>`` overrides and legacy
+    ``PROACTIVE_IMAP_*`` fallback). Never reads third-party CLI config files or keychains.
+    """
+    acct = (cfg.account or "").strip()
+    env_host = resolve_account_env_value(env, cfg.imap_host_env, acct)
+    env_user = resolve_account_env_value(env, cfg.imap_user_env, acct)
+    env_pass = resolve_account_env_value(env, cfg.imap_pass_env, acct)
     if env_host and env_user and env_pass:
-        raw_port = resolve_env_value(environ, "LOOKOUT_IMAP_PORT", "PROACTIVE_IMAP_PORT") or "993"
+        raw_port = resolve_account_env_value(env, "LOOKOUT_IMAP_PORT", acct, "PROACTIVE_IMAP_PORT") or "993"
         port = int(raw_port) if raw_port.isdigit() else 993
-        return ImapCredentials(host=env_host, port=port, user=env_user, password=env_pass, source="env"), None
+        src = f"env:{acct}" if acct else "env"
+        return ImapCredentials(host=env_host, port=port, user=env_user, password=env_pass, source=src), None
 
-    # Fallback: auto-discover IMAP settings from ~/.config/himalaya/config.toml
-    cfg_path = himalaya_config_path
-    if cfg_path is None:
-        raw_h = str(environ.get("HIMALAYA_CONFIG") or "").strip()
-        cfg_path = Path(raw_h).expanduser() if raw_h else (Path.home() / ".config" / "himalaya" / "config.toml")
-    if not cfg_path.is_file():
-        return None, "Neither LOOKOUT_IMAP_* nor ~/.config/himalaya/config.toml found."
-    if tomllib is None:
-        return None, "Python >= 3.11 (tomllib) required to read Himalaya config."
-    try:
-        parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return None, f"Himalaya config unreadable: {str(exc)[:120]}"
-
-    accounts = parsed.get("accounts")
-    if not isinstance(accounts, dict) or not accounts:
-        return None, "No accounts found in Himalaya config."
-
-    acct_name = (cfg.account or "").strip()
-    acct_data: Optional[dict[str, Any]] = None
-    if acct_name and isinstance(accounts.get(acct_name), dict):
-        acct_data = accounts[acct_name]
-    elif not acct_name:
-        for name, entry in accounts.items():
-            if isinstance(entry, dict) and entry.get("default"):
-                acct_name = str(name)
-                acct_data = entry
-                break
-        if acct_data is None:
-            first_name = next(iter(accounts.keys()))
-            acct_name = str(first_name)
-            acct_data = accounts[first_name] if isinstance(accounts[first_name], dict) else None
-    if acct_data is None:
-        return None, f"Himalaya account `{acct_name}` not found."
-
-    backend = acct_data.get("backend")
-    if not isinstance(backend, dict) or str(backend.get("type") or "").lower() != "imap":
-        return None, f"Himalaya account `{acct_name}` does not use an IMAP backend."
-
-    host = str(backend.get("host") or "").strip()
-    port = int(backend.get("port") or 993)
-    user = str(backend.get("login") or acct_data.get("email") or "").strip()
-    if not host or not user:
-        return None, f"Himalaya account `{acct_name}` is missing host/login."
-
-    auth = backend.get("auth") if isinstance(backend.get("auth"), dict) else {}
-    password = ""
-    if isinstance(auth.get("raw"), str) and auth["raw"].strip():
-        password = auth["raw"].strip()
-    elif isinstance(auth.get("cmd"), str) and auth["cmd"].strip():
-        cmd_str = auth["cmd"].strip()
-        try:
-            argv = shlex.split(cmd_str)
-        except ValueError as exc:
-            return None, f"Invalid Himalaya auth.cmd: {exc}"
-        if not argv:
-            return None, "Empty Himalaya auth.cmd."
-        if command_runner is not None:
-            rc, stdout, stderr = command_runner(argv)
-        else:
-            try:
-                proc = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    stdin=subprocess.DEVNULL,
-                    check=False,
-                )
-                rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
-            except (OSError, subprocess.SubprocessError) as exc:
-                return None, f"Password command failed: {str(exc)[:120]}"
-        if rc != 0:
-            err = (stderr or stdout or f"exit {rc}").strip()[:140]
-            return None, f"Password command failed ({err})"
-        password = (stdout or "").strip()
-    else:
-        return None, f"Himalaya account `{acct_name}` has no supported password auth (`raw`/`cmd`)."
-
-    if not password:
-        return None, f"Empty password for Himalaya account `{acct_name}`."
-
-    return ImapCredentials(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        source=f"himalaya:{acct_name}",
-    ), None
+    return (
+        None,
+        (
+            f"Configure {cfg.imap_host_env}, {cfg.imap_user_env}, and {cfg.imap_pass_env} "
+            "(via Hermes profile secrets / .env) to enable IMAP IDLE."
+        ),
+    )
 
 
 def parse_exists_count(line: bytes) -> Optional[int]:
@@ -692,7 +606,7 @@ class ImapIdleWatcher:
             _close_imap_safely(conn)
 
 
-def _send_imap_id_safe(conn: Any, *, version: str = "0.5.1") -> bool:
+def _send_imap_id_safe(conn: Any, *, version: str = "0.6.0") -> bool:
     """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open)."""
     if not (hasattr(conn, "_new_tag") and hasattr(conn, "send") and hasattr(conn, "readline")):
         return False

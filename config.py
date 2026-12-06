@@ -3,12 +3,14 @@
 Defaults to ``shadow`` mode so installing or enabling the plugin never emits
 live notifications until the user explicitly switches to ``active``.
 Secrets (IMAP passwords, private ICS URLs) are NEVER stored in ``config.yaml``;
-they are read strictly from environment / ``.env`` variables.
+they are resolved strictly through Hermes's profile-scoped ``agent.secret_scope.get_secret``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+import re
 from typing import Any, Mapping, Optional, Tuple
 
 VALID_MODES = frozenset({"off", "shadow", "active"})
@@ -53,7 +55,6 @@ class CalendarConfig:
     enabled: bool = True
     backend: str = "auto"           # auto | google_oauth | ics | gog
     account: str = ""               # gog account email
-    google_token_path: str = ""     # optional override; default auto-discovers <HERMES_HOME>/google_token.json
     calendar_ids: Tuple[str, ...] = ("primary",)
     ics_paths: Tuple[str, ...] = ()
     ics_url_env: str = "LOOKOUT_CALENDAR_ICS_URL"
@@ -83,17 +84,57 @@ class CommsConfig:
         return self.mode == "active"
 
 
-def resolve_env_value(environ: Mapping[str, str], key: str, legacy_key: str = "") -> str:
-    """Read an env var with seamless fallback from ``LOOKOUT_*`` to legacy ``PROACTIVE_*``."""
-    val = str(environ.get(key) or "").strip()
+_ACCT_SUFFIX_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def get_profile_secret(name: str, *, environ: Optional[Mapping[str, str]] = None) -> str:
+    """Resolve one secret via Hermes's profile-scoped ``agent.secret_scope.get_secret``.
+
+    When an explicit *environ* mapping is passed (e.g. in unit tests), reads solely from
+    that mapping. At runtime inside Hermes, delegates to ``agent.secret_scope.get_secret``
+    so multi-profile gateway multiplexing stays strictly isolated.
+    """
+    key = str(name or "").strip()
+    if not key:
+        return ""
+    if environ is not None:
+        return str(environ.get(key) or "").strip()
+    try:
+        from agent.secret_scope import get_secret
+        val = get_secret(key, "")
+        return str(val or "").strip()
+    except ImportError:
+        return str(os.environ.get(key) or "").strip()
+    except Exception:
+        return ""
+
+
+def resolve_env_value(environ: Optional[Mapping[str, str]], key: str, legacy_key: str = "") -> str:
+    """Read a profile-scoped secret with seamless fallback from ``LOOKOUT_*`` to legacy ``PROACTIVE_*``."""
+    val = get_profile_secret(key, environ=environ)
     if val:
         return val
     fallback = legacy_key.strip()
     if not fallback and key.startswith("LOOKOUT_"):
         fallback = "PROACTIVE_" + key[len("LOOKOUT_"):]
     if fallback:
-        return str(environ.get(fallback) or "").strip()
+        return get_profile_secret(fallback, environ=environ)
     return ""
+
+
+def resolve_account_env_value(
+    environ: Optional[Mapping[str, str]],
+    key: str,
+    account: str = "",
+    legacy_key: str = "",
+) -> str:
+    """Resolve an optional account-suffixed secret (e.g. ``LOOKOUT_IMAP_USER_WORK``) with base fallback."""
+    acct = _ACCT_SUFFIX_RE.sub("_", str(account or "").strip()).strip("_").upper()
+    if acct:
+        scoped = resolve_env_value(environ, f"{key}_{acct}", f"{legacy_key}_{acct}" if legacy_key else "")
+        if scoped:
+            return scoped
+    return resolve_env_value(environ, key, legacy_key)
 
 
 def _as_bool(val: Any, default: bool) -> bool:
@@ -186,7 +227,6 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
         enabled=_as_bool(c.get("enabled"), True),
         backend=cal_backend,
         account=str(c.get("account") or "").strip(),
-        google_token_path=str(c.get("google_token_path") or "").strip(),
         calendar_ids=cal_ids,
         ics_paths=ics_paths,
         ics_url_env=str(c.get("ics_url_env") or "LOOKOUT_CALENDAR_ICS_URL").strip(),

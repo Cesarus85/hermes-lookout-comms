@@ -1,11 +1,14 @@
-"""Strictly read-only calendar readers (Google OAuth Calendar v3 GET, stdlib ICS, gog).
+"""Strictly read-only calendar readers (Hermes-managed Google OAuth GET, stdlib ICS, gog).
 
 Invariants:
 - NEVER creates, modifies, or deletes calendar events.
-- ``google_oauth`` reads ``<HERMES_HOME>/google_token.json`` read-only (NEVER rewrites it),
-  refreshes the access token strictly in memory when needed, and performs ONLY HTTP ``GET``
-  requests against Google Calendar API v3.
-- ICS feeds require ``https://`` (no plain HTTP) or local ``.ics`` files.
+- ``google_oauth`` uses Hermes's official ``oauth:`` manifest grant via
+  ``hermes_cli.plugin_provider_requests.credentialed_provider_request("google-calendar", "GET", ...)``.
+  Hermes signs in (``hermes auth add hermes-lookout-comms:google-calendar``), stores and
+  refreshes the grant, and attaches the bearer strictly to ``www.googleapis.com`` with the
+  read-only ``calendar.readonly`` scope. This plugin NEVER reads token files or refreshes tokens.
+- ICS feeds require ``https://`` (no plain HTTP) or local ``.ics`` files, resolving URLs
+  through Hermes's profile-scoped ``agent.secret_scope.get_secret``.
 - ``gog`` is invoked with ``--enable-commands=calendar.events`` and ``shell=False``.
 """
 
@@ -13,8 +16,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import json
-import os
 from pathlib import Path
 import subprocess
 from typing import Any, Callable, Mapping, Optional
@@ -23,6 +24,8 @@ import urllib.request
 
 from .config import CalendarConfig, resolve_env_value
 from .mail_reader import find_binary, loads_json_tolerant
+
+GOOGLE_OAUTH_PROVIDER_ID = "google-calendar"
 
 
 @dataclass(frozen=True)
@@ -37,33 +40,60 @@ class CalendarEvent:
     response_status: str = ""  # accepted | needsaction | tentative | declined | ""
 
 
-def resolve_google_token_path(
-    cfg: CalendarConfig,
+def _google_calendar_get(
+    url: str,
     *,
-    env: Optional[Mapping[str, str]] = None,
-) -> Optional[Path]:
-    """Return a readable Google OAuth token JSON with calendar scope, or None."""
-    environ = env if env is not None else os.environ
-    if cfg.google_token_path:
-        candidate = Path(cfg.google_token_path).expanduser()
-    else:
-        hermes_home = Path(environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
-        candidate = hermes_home / "google_token.json"
-    if not candidate.is_file():
-        return None
+    request_fn: Optional[Callable[..., Any]] = None,
+) -> tuple[Optional[str], Optional[str], bool]:
+    """Perform a strictly read-only GET via Hermes's ``credentialed_provider_request``.
+
+    Returns ``(response_text, error_message, not_signed_in)``.
+    """
+    not_signed_in_types: tuple[type[BaseException], ...] = ()
+    caller = request_fn
+    if caller is None:
+        try:
+            from hermes_cli.plugin_provider_requests import (
+                ProviderNotSignedIn,
+                credentialed_provider_request,
+            )
+            caller = credentialed_provider_request
+            not_signed_in_types = (ProviderNotSignedIn,)
+        except ImportError:
+            return (
+                None,
+                "Hermes managed OAuth (credentialed_provider_request) requires Hermes Agent >= 0.23.0.",
+                True,
+            )
+
     try:
-        data = json.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if not (data.get("token") or data.get("refresh_token")):
-        return None
-    scopes = data.get("scopes")
-    if isinstance(scopes, list) and scopes:
-        if not any("calendar" in str(s).lower() for s in scopes):
-            return None
-    return candidate
+        resp = caller(
+            GOOGLE_OAUTH_PROVIDER_ID,
+            "GET",
+            url,
+            headers={"Accept": "application/json"},
+            timeout=15.0,
+        )
+    except Exception as exc:
+        if (not_signed_in_types and isinstance(exc, not_signed_in_types)) or type(exc).__name__ == "ProviderNotSignedIn":
+            return (
+                None,
+                "Google Calendar OAuth is not signed in. Run: hermes auth add hermes-lookout-comms:google-calendar",
+                True,
+            )
+        if isinstance(exc, PermissionError):
+            return None, f"Google Calendar OAuth unavailable in this context ({exc})", True
+        return None, f"Google Calendar GET failed: {str(exc)[:160]}", False
+
+    status = int(getattr(resp, "status_code", 200))
+    raw_content = getattr(resp, "content", b"")
+    if isinstance(raw_content, (bytes, bytearray)):
+        text = bytes(raw_content).decode("utf-8", errors="replace")
+    else:
+        text = str(raw_content or "")
+    if not (200 <= status < 300):
+        return None, f"Google Calendar API returned HTTP {status}", False
+    return text, None, False
 
 
 def read_upcoming_events(
@@ -71,6 +101,7 @@ def read_upcoming_events(
     *,
     now_dt: Optional[datetime] = None,
     env: Optional[Mapping[str, str]] = None,
+    request_fn: Optional[Callable[..., Any]] = None,
 ) -> tuple[list[CalendarEvent], str, Optional[str]]:
     """Read upcoming calendar events strictly read-only.
 
@@ -79,10 +110,8 @@ def read_upcoming_events(
     if not cfg.enabled:
         return [], "disabled", None
     now = now_dt or datetime.now().astimezone()
-    environ = env if env is not None else os.environ
 
-    has_ics = bool(cfg.ics_paths or resolve_env_value(environ, cfg.ics_url_env))
-    has_google_oauth = resolve_google_token_path(cfg, env=environ) is not None
+    has_ics = bool(cfg.ics_paths or resolve_env_value(env, cfg.ics_url_env))
     order: list[str]
     if cfg.backend != "auto":
         order = [cfg.backend]
@@ -90,8 +119,7 @@ def read_upcoming_events(
         order = []
         if has_ics:
             order.append("ics")
-        if has_google_oauth:
-            order.append("google_oauth")
+        order.append("google_oauth")
         if find_binary("gog"):
             order.append("gog")
 
@@ -99,15 +127,18 @@ def read_upcoming_events(
         return (
             [],
             "none",
-            f"No calendar backend configured (google_token.json, {cfg.ics_url_env}, ics_paths, or gog).",
+            (
+                f"No calendar backend configured ({cfg.ics_url_env}, ics_paths, "
+                "hermes auth add hermes-lookout-comms:google-calendar, or gog)."
+            ),
         )
 
     last_err: Optional[str] = None
     for backend in order:
         if backend == "ics":
-            events, err = read_calendar_ics(cfg, now_dt=now, env=environ)
+            events, err = read_calendar_ics(cfg, now_dt=now, env=env)
         elif backend == "google_oauth":
-            events, err = read_calendar_google_oauth(cfg, now_dt=now, env=environ)
+            events, err = read_calendar_google_oauth(cfg, now_dt=now, request_fn=request_fn)
         elif backend == "gog":
             events, err = read_calendar_gog(cfg, now_dt=now)
         else:
@@ -123,26 +154,10 @@ def read_calendar_google_oauth(
     cfg: CalendarConfig,
     *,
     now_dt: Optional[datetime] = None,
-    env: Optional[Mapping[str, str]] = None,
-    opener: Callable[..., Any] = urllib.request.urlopen,
+    request_fn: Optional[Callable[..., Any]] = None,
 ) -> tuple[list[CalendarEvent], Optional[str]]:
-    """Read Google Calendar v3 events strictly via HTTP GET using ``google_token.json``.
-
-    Never mutates ``google_token.json`` on disk; any token refresh lives solely in memory.
-    """
-    token_path = resolve_google_token_path(cfg, env=env)
-    if token_path is None:
-        return [], "google_token.json with Calendar scope not found"
-    try:
-        token_data = json.loads(token_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return [], f"google_token.json unreadable: {exc}"
-
+    """Read Google Calendar v3 events strictly via HTTP GET using Hermes-managed OAuth."""
     now = now_dt or datetime.now().astimezone()
-    access_token, err = _ensure_google_access_token(token_data, now_dt=now, opener=opener)
-    if err or not access_token:
-        return [], err or "no valid OAuth access token"
-
     time_min = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     time_max = (now + timedelta(hours=max(1, cfg.lookahead_hours))).astimezone(timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
@@ -163,20 +178,11 @@ def read_calendar_google_oauth(
     for cal_id in (cfg.calendar_ids or ("primary",)):
         encoded_id = urllib.parse.quote(cal_id, safe="")
         url = f"https://www.googleapis.com/calendar/v3/calendars/{encoded_id}/events?{query}"
-        req = urllib.request.Request(
-            url,
-            method="GET",
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-                "User-Agent": "hermes-lookout-comms/0.4",
-            },
-        )
-        try:
-            with opener(req, timeout=15) as resp:
-                raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
-        except Exception as exc:
-            errors.append(f"Calendar '{cal_id}' GET failed: {str(exc)[:160]}")
+        raw, err, not_signed_in = _google_calendar_get(url, request_fn=request_fn)
+        if not_signed_in:
+            return [], err or "Google Calendar OAuth not signed in"
+        if err or raw is None:
+            errors.append(f"Calendar '{cal_id}': {err}")
             continue
         loaded_any = True
         for ev in parse_gog_events(
@@ -200,38 +206,14 @@ def list_google_calendars(
     cfg: CalendarConfig,
     *,
     now_dt: Optional[datetime] = None,
-    env: Optional[Mapping[str, str]] = None,
-    opener: Callable[..., Any] = urllib.request.urlopen,
+    request_fn: Optional[Callable[..., Any]] = None,
 ) -> tuple[list[dict[str, str]], Optional[str]]:
-    """List readable Google Calendars strictly via HTTP GET (never mutates ``google_token.json``)."""
-    token_path = resolve_google_token_path(cfg, env=env)
-    if token_path is None:
-        return [], "google_token.json with Calendar scope not found"
-    try:
-        token_data = json.loads(token_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return [], f"google_token.json unreadable: {exc}"
-
-    now = now_dt or datetime.now().astimezone()
-    access_token, err = _ensure_google_access_token(token_data, now_dt=now, opener=opener)
-    if err or not access_token:
-        return [], err or "no valid OAuth access token"
-
+    """List readable Google Calendars strictly via HTTP GET using Hermes-managed OAuth."""
+    _ = cfg, now_dt
     url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=50"
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "application/json",
-            "User-Agent": "hermes-lookout-comms/0.4",
-        },
-    )
-    try:
-        with opener(req, timeout=15) as resp:
-            raw = resp.read(1024 * 1024).decode("utf-8", errors="replace")
-    except Exception as exc:
-        return [], f"Google CalendarList GET failed: {str(exc)[:160]}"
+    raw, err, _not_signed_in = _google_calendar_get(url, request_fn=request_fn)
+    if err or raw is None:
+        return [], err or "Google CalendarList GET failed"
 
     data = loads_json_tolerant(raw, default={})
     items = data.get("items") if isinstance(data, dict) else []
@@ -255,72 +237,13 @@ def list_google_calendars(
     return out, None
 
 
-def _ensure_google_access_token(
-    token_data: Mapping[str, Any],
-    *,
-    now_dt: datetime,
-    opener: Callable[..., Any],
-) -> tuple[Optional[str], Optional[str]]:
-    token = str(token_data.get("token") or "").strip()
-    expiry_raw = str(token_data.get("expiry") or "").strip()
-    needs_refresh = not token
-    if expiry_raw:
-        iso = expiry_raw[:-1] + "+00:00" if expiry_raw.endswith("Z") else expiry_raw
-        try:
-            exp_dt = datetime.fromisoformat(iso)
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            if exp_dt <= now_dt.astimezone(timezone.utc) + timedelta(seconds=60):
-                needs_refresh = True
-        except ValueError:
-            needs_refresh = True
-    if not needs_refresh and token:
-        return token, None
-
-    refresh_token = str(token_data.get("refresh_token") or "").strip()
-    client_id = str(token_data.get("client_id") or "").strip()
-    client_secret = str(token_data.get("client_secret") or "").strip()
-    token_uri = str(token_data.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
-    if not (refresh_token and client_id and client_secret):
-        return (token, None) if token else (None, "OAuth token expired and no refresh_token available")
-    if not token_uri.lower().startswith("https://"):
-        return None, "invalid token_uri (only https:// allowed)"
-
-    body = urllib.parse.urlencode({
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "refresh_token": refresh_token,
-        "grant_type": "refresh_token",
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        token_uri,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "User-Agent": "hermes-lookout-comms/0.4",
-        },
-    )
-    try:
-        with opener(req, timeout=15) as resp:
-            payload = json.loads(resp.read(128 * 1024).decode("utf-8", errors="replace"))
-    except Exception as exc:
-        return None, f"OAuth token refresh failed: {str(exc)[:160]}"
-    refreshed = str((payload or {}).get("access_token") or "").strip()
-    if not refreshed:
-        return None, "OAuth token refresh did not return an access_token"
-    return refreshed, None
-
-
 def read_calendar_ics(
     cfg: CalendarConfig,
     *,
     now_dt: Optional[datetime] = None,
-    env: Optional[dict[str, str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> tuple[list[CalendarEvent], Optional[str]]:
     now = now_dt or datetime.now().astimezone()
-    environ = env if env is not None else os.environ
     events: list[CalendarEvent] = []
     errors: list[str] = []
     loaded_any = False
@@ -337,13 +260,13 @@ def read_calendar_ics(
         except OSError as exc:
             errors.append(f"ICS read failed ({p.name}): {exc}")
 
-    url = resolve_env_value(environ, cfg.ics_url_env)
+    url = resolve_env_value(env, cfg.ics_url_env)
     if url:
         if not url.lower().startswith("https://"):
             errors.append(f"{cfg.ics_url_env} must use https://")
         else:
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "hermes-lookout-comms/0.4"})
+                req = urllib.request.Request(url, headers={"User-Agent": "hermes-lookout-comms/0.6"})
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
                 events.extend(parse_ics_text(raw, now_dt=now, lookahead_hours=cfg.lookahead_hours))
@@ -524,14 +447,12 @@ def _parse_ics_dt(raw: str, *, default_tz: Any) -> tuple[Optional[datetime], boo
     text = (raw or "").strip()
     if not text:
         return None, False
-    # All-day YYYYMMDD
     if len(text) == 8 and text.isdigit():
         try:
             dt = datetime(int(text[0:4]), int(text[4:6]), int(text[6:8]), 0, 0, tzinfo=default_tz)
             return dt, True
         except ValueError:
             return None, False
-    # Date-time YYYYMMDDTHHMMSS[Z]
     is_utc = text.endswith("Z")
     core = text[:-1] if is_utc else text
     if len(core) == 15 and core[8] == "T":

@@ -21,7 +21,7 @@ import shutil
 import subprocess
 from typing import Any, Mapping, Optional
 
-from .config import MailConfig, resolve_env_value
+from .config import MailConfig, resolve_account_env_value
 
 _EXTRA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 
@@ -52,17 +52,18 @@ def _read_single_account_mail(
     cfg: MailConfig,
     *,
     now: datetime,
-    environ: Mapping[str, str],
+    environ: Optional[Mapping[str, str]],
 ) -> tuple[list[MailEnvelope], str, Optional[str]]:
     order: list[str]
     if cfg.backend != "auto":
         order = [cfg.backend]
     else:
         order = []
+        acct = cfg.account.strip()
         if (
-            resolve_env_value(environ, cfg.imap_host_env)
-            and resolve_env_value(environ, cfg.imap_user_env)
-            and resolve_env_value(environ, cfg.imap_pass_env)
+            resolve_account_env_value(environ, cfg.imap_host_env, acct)
+            and resolve_account_env_value(environ, cfg.imap_user_env, acct)
+            and resolve_account_env_value(environ, cfg.imap_pass_env, acct)
         ):
             order.append("imap")
         if find_binary("himalaya"):
@@ -105,7 +106,7 @@ def read_unread_mail(
     if not cfg.enabled:
         return [], "disabled", None
     now = now_dt or datetime.now().astimezone()
-    environ = env if env is not None else os.environ
+    environ = env
 
     accounts = cfg.effective_accounts()
     if len(accounts) <= 1:
@@ -295,18 +296,20 @@ def read_mail_imap(
     now_dt: Optional[datetime] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> tuple[list[MailEnvelope], Optional[str]]:
-    environ = env if env is not None else os.environ
-    host = resolve_env_value(environ, cfg.imap_host_env)
-    user = resolve_env_value(environ, cfg.imap_user_env)
-    password = resolve_env_value(environ, cfg.imap_pass_env)
+    acct = cfg.account.strip()
+    host = resolve_account_env_value(env, cfg.imap_host_env, acct)
+    user = resolve_account_env_value(env, cfg.imap_user_env, acct)
+    password = resolve_account_env_value(env, cfg.imap_pass_env, acct)
+    raw_port = resolve_account_env_value(env, "LOOKOUT_IMAP_PORT", acct, "PROACTIVE_IMAP_PORT") or "993"
+    port = int(raw_port) if raw_port.isdigit() else 993
     if not (host and user and password):
-        return [], f"missing env vars ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
+        return [], f"missing profile secrets ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
 
     now = now_dt or datetime.now().astimezone()
     cutoff = now - timedelta(hours=max(1, cfg.lookback_hours))
     conn: Optional[imaplib.IMAP4_SSL] = None
     try:
-        conn = imaplib.IMAP4_SSL(host, timeout=15)
+        conn = imaplib.IMAP4_SSL(host, port, timeout=15)
         conn.login(user, password)
         status, _ = conn.select(cfg.folder, readonly=True)
         if status != "OK":
@@ -435,17 +438,18 @@ def _read_single_account_warmup_headers(
     *,
     limit: int,
     now: datetime,
-    environ: Mapping[str, str],
+    environ: Optional[Mapping[str, str]],
 ) -> tuple[list[tuple[str, Optional[datetime]]], str, Optional[str]]:
     order: list[str]
+    acct = cfg.account.strip()
     if cfg.backend != "auto":
         order = [cfg.backend]
     else:
         order = []
         if (
-            resolve_env_value(environ, cfg.imap_host_env)
-            and resolve_env_value(environ, cfg.imap_user_env)
-            and resolve_env_value(environ, cfg.imap_pass_env)
+            resolve_account_env_value(environ, cfg.imap_host_env, acct)
+            and resolve_account_env_value(environ, cfg.imap_user_env, acct)
+            and resolve_account_env_value(environ, cfg.imap_pass_env, acct)
         ):
             order.append("imap")
         if find_binary("himalaya"):
@@ -484,15 +488,17 @@ def _read_single_account_warmup_headers(
             return parse_himalaya_warmup_headers(proc.stdout, now_dt=now), "himalaya", None
 
         if backend == "imap":
-            host = resolve_env_value(environ, cfg.imap_host_env)
-            user = resolve_env_value(environ, cfg.imap_user_env)
-            password = resolve_env_value(environ, cfg.imap_pass_env)
+            host = resolve_account_env_value(environ, cfg.imap_host_env, acct)
+            user = resolve_account_env_value(environ, cfg.imap_user_env, acct)
+            password = resolve_account_env_value(environ, cfg.imap_pass_env, acct)
+            raw_port = resolve_account_env_value(environ, "LOOKOUT_IMAP_PORT", acct, "PROACTIVE_IMAP_PORT") or "993"
+            port = int(raw_port) if raw_port.isdigit() else 993
             if not (host and user and password):
-                last_err = f"imap: missing env vars ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
+                last_err = f"imap: missing profile secrets ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})"
                 continue
             conn: Optional[imaplib.IMAP4_SSL] = None
             try:
-                conn = imaplib.IMAP4_SSL(host, timeout=15)
+                conn = imaplib.IMAP4_SSL(host, port, timeout=15)
                 conn.login(user, password)
                 st, _ = conn.select(cfg.folder, readonly=True)
                 if st != "OK":
@@ -568,7 +574,7 @@ def read_recent_headers_for_warmup(
     if not cfg.enabled:
         return [], "disabled", None
     now = now_dt or datetime.now().astimezone()
-    environ = env if env is not None else os.environ
+    environ = env
     accounts = cfg.effective_accounts()
     if len(accounts) <= 1:
         acct = accounts[0] if accounts else ""
