@@ -13,6 +13,6 @@ description: >-
   shadow mode.
 plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
-    ref: "PENDING_LOOKOUT_SHA"
+    ref: "ee4cf329cdba64d264b04c06a2052a2b8504b771"
   - repo: https://github.com/Cesarus85/hermes-lookout-comms
-    ref: "PENDING_COMMS_SHA"
+    ref: "01807eb1c39f57642170501afffb46d7a66c95e5"
