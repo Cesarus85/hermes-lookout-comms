@@ -26,6 +26,7 @@ from hermes_lookout_comms_pkg.imap_idle import (
     ImapCredentials,
     ImapIdleWatcher,
     MultiImapIdleManager,
+    enable_tcp_keepalive,
     is_expunge_line,
     parse_exists_count,
     resolve_imap_credentials,
@@ -765,6 +766,212 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
 
         self.assertTrue(any(b" ID (" in c for c in sent_cmds))
         self.assertTrue(any(b"IDLE" in c for c in sent_cmds))
+
+    def test_v051_imap_idle_delayed_select_uidnext_reconnect_and_slow_scan_catchup(self):
+        import socket
+        import threading
+        import time
+
+        # 1. TCP keepalive works cleanly on real TCP socket
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.assertTrue(enable_tcp_keepalive(tcp_sock))
+        finally:
+            tcp_sock.close()
+
+        # 2. Delayed wake after multiple poll slices (proves zero SocketIO timeout poisoning on Py 3.11-3.13!)
+        #    PLUS: during scan #1, a second email arrives (UIDNEXT 101 -> 102) -> caught immediately by post-scan EXAMINE!
+        client_sock, server_sock = socket.socketpair()
+        wakes: list[float] = []
+        second_wake = threading.Event()
+        uidnext_box = [100]
+
+        class _DelayedUidnextImap:
+            def __init__(self, _h: str, _p: int) -> None:
+                self._rfile = client_sock.makefile("rb")
+                self._n = 0
+                self._idle_round = 0
+
+            def login(self, _u: str, _pw: str):
+                return ("OK", [b"ok"])
+
+            def select(self, _mb: str = "INBOX", readonly: bool = False):
+                assert readonly is True
+                return ("OK", [b"10"])
+
+            def response(self, code: str):
+                if code == "UIDNEXT":
+                    return ("UIDNEXT", [str(uidnext_box[0]).encode("ascii")])
+                if code == "UIDVALIDITY":
+                    return ("UIDVALIDITY", [b"1"])
+                return (code, [None])
+
+            def _new_tag(self) -> bytes:
+                self._n += 1
+                return f"D{self._n:03d}".encode("ascii")
+
+            def socket(self):
+                return client_sock
+
+            def send(self, data: bytes) -> None:
+                if b" ID (" in data:
+                    tag = data.split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" OK ID\r\n")
+                elif b"IDLE" in data:
+                    self._idle_round += 1
+                    server_sock.sendall(b"+ idling\r\n")
+                    if self._idle_round == 1:
+                        def _delayed_push():
+                            # Sleep across 4x 0.06s select slices before pushing Mail #1
+                            time.sleep(0.28)
+                            uidnext_box[0] = 101
+                            try:
+                                server_sock.sendall(b"* 11 EXISTS\r\n")
+                            except OSError:
+                                pass
+                        threading.Thread(target=_delayed_push, daemon=True).start()
+                elif b"DONE" in data:
+                    tag = f"D{self._n:03d}".encode("ascii")
+                    try:
+                        server_sock.sendall(tag + b" OK DONE\r\n")
+                    except OSError:
+                        pass
+
+            def readline(self) -> bytes:
+                return self._rfile.readline()
+
+            def logout(self):
+                try:
+                    self._rfile.close()
+                except Exception:
+                    pass
+                return ("BYE", [b"bye"])
+
+        def _on_mail_delayed():
+            wakes.append(time.monotonic())
+            if len(wakes) == 1:
+                # Simulate Mail #2 arriving while scan #1 is running!
+                uidnext_box[0] = 102
+            else:
+                second_wake.set()
+
+        watcher = ImapIdleWatcher(
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, folder="INBOX"),
+            on_new_mail=_on_mail_delayed,
+            cred_resolver=lambda _c: (ImapCredentials("imap.example.org", 993, "u", "p", "env"), None),
+            imap_factory=_DelayedUidnextImap,
+            debounce_seconds=0.0,
+            poll_slice_seconds=0.06,
+        )
+        try:
+            watcher.start()
+            self.assertTrue(
+                second_wake.wait(timeout=3.0),
+                f"Expected delayed wake + arrived_during_scan catch-up (got {len(wakes)} wake(s))",
+            )
+            self.assertEqual(watcher.snapshot().reconnects, 0)
+            self.assertEqual(watcher.snapshot().last_uidnext, 102)
+            watcher.stop()
+            if watcher._thread is not None:
+                watcher._thread.join(timeout=2.0)
+        finally:
+            for s in (client_sock, server_sock):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        # 3. Reconnect catch-up when mail arrives during a server BYE/drop (same EXISTS=10, UIDNEXT 200 -> 201!)
+        #    Note: session 1 disconnects immediately via BYE, watcher reconnects with UIDNEXT=201 -> MUST fire!
+        session_num = [0]
+        reconnect_wake = threading.Event()
+        open_socks: list[socket.socket] = []
+
+        class _ReconnectImap:
+            def __init__(self, _h: str, _p: int) -> None:
+                session_num[0] += 1
+                self._s = session_num[0]
+                cs, ss = socket.socketpair()
+                open_socks.extend([cs, ss])
+                self._cs, self._ss = cs, ss
+                self._rfile = cs.makefile("rb")
+                self._n = 0
+
+            def login(self, _u: str, _pw: str):
+                return ("OK", [b"ok"])
+
+            def select(self, _mb: str = "INBOX", readonly: bool = False):
+                assert readonly is True
+                # Same EXISTS=10 across both sessions (e.g. 1 deleted + 1 received during drop),
+                # ONLY UIDNEXT reveals the missed mail!
+                return ("OK", [b"10"])
+
+            def response(self, code: str):
+                if code == "UIDNEXT":
+                    return ("UIDNEXT", [b"200" if self._s == 1 else b"201"])
+                if code == "UIDVALIDITY":
+                    return ("UIDVALIDITY", [b"1"])
+                return (code, [None])
+
+            def _new_tag(self) -> bytes:
+                self._n += 1
+                return f"R{self._n:03d}".encode("ascii")
+
+            def socket(self):
+                return self._cs
+
+            def send(self, data: bytes) -> None:
+                if b" ID (" in data:
+                    tag = data.split(b" ", 1)[0]
+                    self._ss.sendall(tag + b" OK ID\r\n")
+                elif b"IDLE" in data:
+                    if self._s == 1:
+                        self._ss.sendall(b"+ idling\r\n* BYE server rotating\r\n")
+                    else:
+                        self._ss.sendall(b"+ idling\r\n")
+                elif b"DONE" in data:
+                    tag = f"R{self._n:03d}".encode("ascii")
+                    try:
+                        self._ss.sendall(tag + b" OK DONE\r\n")
+                    except OSError:
+                        pass
+
+            def readline(self) -> bytes:
+                return self._rfile.readline()
+
+            def logout(self):
+                try:
+                    self._rfile.close()
+                except Exception:
+                    pass
+                return ("BYE", [b"bye"])
+
+        watcher2 = ImapIdleWatcher(
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, folder="INBOX"),
+            on_new_mail=reconnect_wake.set,
+            cred_resolver=lambda _c: (ImapCredentials("imap.example.org", 993, "u", "p", "env"), None),
+            imap_factory=_ReconnectImap,
+            debounce_seconds=0.0,
+            poll_slice_seconds=0.06,
+            initial_backoff_seconds=0.05,
+        )
+        try:
+            watcher2.start()
+            self.assertTrue(
+                reconnect_wake.wait(timeout=3.0),
+                "Expected UIDNEXT reconnect catch-up to fire even when EXISTS stayed 10",
+            )
+            self.assertGreaterEqual(watcher2.snapshot().reconnects, 1)
+            self.assertEqual(watcher2.snapshot().last_uidnext, 201)
+            watcher2.stop()
+            if watcher2._thread is not None:
+                watcher2._thread.join(timeout=2.0)
+        finally:
+            for s in open_socks:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def test_v050_stage2_opt_in_ai_header_triage_cache_cap_and_fail_open(self):
         from types import SimpleNamespace

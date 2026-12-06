@@ -526,6 +526,7 @@ class CommsController:
                 f"- Strictly headers-only (`From` + `Subject`, never email bodies), cached per email in `comms.db`, "
                 f"max `{cfg.max_llm_triage_per_scan}` uncached call(s)/scan.\n"
                 "- Bulk/newsletters, promo subjects, VIPs, and Stage 1 keyword/time matches remain 0 tokens.\n"
+                "- Run `/comms scan` to evaluate already-unread ambiguous emails right now (new arrivals are triaged automatically).\n"
                 "- Tip: optionally pin a fast or local model under `auxiliary.lookout_mail_triage` in `config.yaml`."
             )
         if action == "off":
@@ -565,7 +566,8 @@ class CommsController:
         if snap is None:
             return "`on` (configured)"
         if snap.connected:
-            return f"`on` (connected: `{snap.host}` via `{snap.source}`, events: `{snap.events_seen}`)"
+            reconn = f", reconnects: `{snap.reconnects}`" if snap.reconnects else ""
+            return f"`on` (connected: `{snap.host}` via `{snap.source}`, events: `{snap.events_seen}`{reconn})"
         if snap.running:
             err = f", note: {snap.last_error[:90]}" if snap.last_error else ""
             return f"`on` (connecting…{err})"

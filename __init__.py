@@ -33,7 +33,7 @@ from .tools import (
     build_comms_rules_handler,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 
 def _start_periodic_poller(
