@@ -108,6 +108,15 @@ auxiliary:
 - **Natural-Language Agent Tool (`comms_rules`):** Just talk to your agent — *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"turn on AI mail header triage"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*.
 - **Automatic Auto-Resolve (`hermes-lookout-comms:resolve`):** As soon as a notified email (Stage 1 or Stage 2) is read/archived or a notified calendar event ends, `hermes-lookout-comms` signals `hermes-lookout` to automatically close (`resolved`) the matching inbox item — fail-safe: mail auto-resolve runs only after an error-free scan and guards against `max_messages` truncation.
 
+### Acting on an Alert (Creating Calendar Events, Tasks, or Replies)
+
+Because `hermes-lookout-comms` is **strictly read-only by design**, it never sends mail, marks messages read, or modifies your calendar on its own. When an alert arrives in Telegram via [`hermes-lookout`](https://github.com/Cesarus85/hermes-lookout), five one-tap buttons let you decide what happens next:
+
+- **`💬 Handle`** — Hands the alert to your assistant in chat so you can say *"Add this to my calendar tomorrow at 4 PM"*, *"Read the full email and check the time"*, or *"Draft a reply"*. Your assistant waits for your confirmation before executing any write action.
+- **`⏰ 2h`** / **`🌅 Tomorrow`** — Snooze silently (0 tokens) for 2 hours or until tomorrow at 08:00.
+- **`✓ Done`** — Dismiss this single alert once (0 tokens).
+- **`🚫 Decline`** — Close the alert and remember the topic for 30 days so similar alerts are suppressed automatically (0 tokens).
+
 ---
 
 ## Supported Backends (macOS & Linux)
@@ -176,6 +185,15 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 | `/comms calendar <on\|off\|list\|add <id>\|remove <id>\|discover>` | Manage calendars or discover readable Google Calendars via read-only GET |
 | `/comms interval <hours>` | Set fallback polling interval (`0.25` to `168` hours, default `0.5` = 30 min) |
 | `/comms doctor` | Verify detected backends, Stage 2 `ctx.llm` readiness, read-only guarantees & zero-residue status |
+
+### Security & Data Disclosure
+
+| Surface | Scope & Guarantees |
+| --- | --- |
+| **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout-comms` inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, or `google_token.json`. |
+| **External permissions** | **Strictly read-only:** `IMAP EXAMINE INBOX` / `BODY.PEEK`, `himalaya envelope list`, `gog --gmail-no-send`, HTTP `GET` to Google Calendar v3 or configured `.ics` URLs. Never fetches email bodies, never sets `\Seen`, never sends mail, never edits calendar events. |
+| **Optional Stage 2 AI triage** | **Off by default (`0` tokens).** When opted in (`/comms triage on`), sends **only** sanitized `From` + `Subject` headers of remaining ambiguous human emails through Hermes's host-owned `ctx.llm` facade (cached 30 days in `comms.db`, bounded per-scan cap, fail-open). |
+| **Clean removal** | `hermes comms teardown --purge` deletes `plugin-data/hermes-lookout-comms/` completely. |
 
 ### Clean Uninstall (Zero Residue)
 
