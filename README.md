@@ -41,7 +41,7 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
 
 ---
 
-## What Gets Detected (`v0.4.0`, 0 LLM tokens, deterministic)
+## What Gets Detected (`v0.4.1`, 0 LLM tokens, deterministic)
 
 1. **Mail ↔ Calendar Clash Detection *(high priority)*:** Spots unread emails mentioning a reschedule or cancellation (`rescheduled`, `cancelled`, `moved to`, `verschoben`, `abgesagt`) that match an upcoming calendar event.
 2. **Smart Calendar-Invite Cross-Check:** Compares invitation emails (*"Invitation: …"*, *"Updated Invitation: …"*, *"Einladung: …"*) against loaded calendar events (date-aware):
@@ -52,7 +52,8 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
 5. **VIP & Ignore Senders + Strict Newsletter Filter:**
    - `/comms vip add <address/domain>` — VIP senders **always** pass through as `high` priority (bypassing Adaptive Silence backoff in `hermes-lookout`), labeled `VIP Mail: …`.
    - `/comms ignore add <address/domain>` — Ignored senders are dropped everywhere, even on urgent subjects.
-   - Bulk/newsletter/noreply spam is filtered automatically while keeping critical transactional alerts (flights, invoices, bookings, delivery alerts).
+   - Bulk/newsletter/noreply spam and promo subjects are filtered automatically while keeping critical transactional alerts (flights, invoices, bookings, delivery alerts), German compound words (*Arzttermin*, *Tischreservierung*, *Zahlungserinnerung*, *Kündigungsfrist*), and concrete human time/day cues (*"Tomorrow mow lawn"*, *"Morgen Rasenmähen"*, *"Friday 16:00 pickup"*).
+   - `/comms scan` reports a compact filter summary (e.g. `Filtered: 2 no-signal, 1 bulk/newsletter`) so you immediately see why any unread email was skipped.
 6. **Read-Only 0-Token Contact Warmup (`/comms warmup`):** Inspects only recent `From` + `Date` envelope headers (never fetches bodies, never sets `\Seen`, never auto-enables anything) and suggests recurring human correspondents (≥ 2 emails) as VIP candidates.
 7. **Natural-Language Agent Tool (`comms_rules`):** Just talk to your agent — *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*.
 8. **Automatic Auto-Resolve (`hermes-lookout-comms:resolve`):** As soon as a notified email is read/archived or a notified calendar event ends, `hermes-lookout-comms` signals `hermes-lookout` to automatically close (`resolved`) the matching inbox item — fail-safe: mail auto-resolve runs only after an error-free scan and guards against `max_messages` truncation.

@@ -8,7 +8,7 @@ from datetime import datetime
 import os
 from typing import Any, Callable, Optional
 
-from .analyzer import CommsFinding, analyze_comms, suggest_vip_candidates
+from .analyzer import CommsFinding, analyze_comms_with_stats, suggest_vip_candidates
 from .calendar_reader import list_google_calendars, read_upcoming_events, resolve_google_token_path
 from .config import VALID_MODES, CommsConfig, resolve_env_value
 from .imap_idle import IdleWatcherSnapshot
@@ -27,6 +27,7 @@ class CommsScanResult:
     skipped_duplicates: int
     errors: tuple[str, ...]
     resolved_count: int = 0
+    filter_summary: str = ""
 
 
 class CommsController:
@@ -95,7 +96,7 @@ class CommsController:
 
         accounts = cfg.mail.effective_accounts()
         multi_account = len(accounts) > 1
-        findings = analyze_comms(
+        findings, analyze_stats = analyze_comms_with_stats(
             mails=mails,
             events=events,
             min_buffer_minutes=cfg.calendar.min_buffer_minutes,
@@ -154,6 +155,7 @@ class CommsController:
             skipped_duplicates=skipped_dups,
             errors=tuple(errors),
             resolved_count=resolved_count,
+            filter_summary=analyze_stats.format_summary(),
         )
 
     def _auto_resolve_completed(
@@ -551,12 +553,13 @@ class CommsController:
 
     def format_scan(self, res: CommsScanResult) -> str:
         resolved_part = f" | Auto-resolved: `{res.resolved_count}`" if res.resolved_count else ""
+        filtered_part = f" | Filtered: `{res.filter_summary}`" if res.filter_summary else ""
         lines = [
             "**Read-Only Mail & Calendar Scan complete**",
             f"- Email: checked `{res.mail_count}` unread (`{res.mail_backend}`) | "
             f"Calendar: checked `{res.calendar_count}` events (`{res.calendar_backend}`)",
             f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-lookout`: `{res.emitted_count}` "
-            f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}",
+            f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}{filtered_part}",
         ]
         if res.errors:
             lines.append("- Notes: " + " | ".join(res.errors))

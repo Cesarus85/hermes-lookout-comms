@@ -11,7 +11,7 @@ import unittest
 from tests._loader import load_plugin_package
 
 pkg = load_plugin_package()
-from hermes_lookout_comms_pkg.analyzer import analyze_comms, suggest_vip_candidates
+from hermes_lookout_comms_pkg.analyzer import analyze_comms, analyze_comms_with_stats, suggest_vip_candidates
 from hermes_lookout_comms_pkg.calendar_reader import (
     CalendarEvent,
     list_google_calendars,
@@ -26,6 +26,7 @@ from hermes_lookout_comms_pkg.imap_idle import (
     ImapCredentials,
     ImapIdleWatcher,
     MultiImapIdleManager,
+    is_expunge_line,
     parse_exists_count,
     resolve_imap_credentials,
 )
@@ -850,6 +851,117 @@ class TestCommsParsersAndAnalyzer(unittest.TestCase):
             self.assertFalse(res_bad["ok"])
             self.assertIn("value", res_bad["error"])
             store.close()
+
+    def test_v041_german_compounds_human_time_cues_promo_guard_and_filter_stats(self):
+        mails = [
+            # Human time/day cues -> MUST pass!
+            MailEnvelope("h1", "Alice <alice@example.org>", "Morgen Rasenmähen", self.now, True, "himalaya"),
+            MailEnvelope("h2", "Bob <bob@example.org>", "Freitag 16 Uhr Schlüssel abholen", self.now, True, "himalaya"),
+            # German compounds -> MUST pass!
+            MailEnvelope("c1", "Praxis <praxis@clinic.example>", "Arzttermin nächste Woche", self.now, True, "himalaya"),
+            MailEnvelope("c2", "Delphi <info@delphi.example>", "Tischreservierung für 4 Personen", self.now, True, "himalaya"),
+            MailEnvelope("c3", "Stadtwerke <noreply@stadtwerke.example>", "Zahlungserinnerung Stromrechnung", self.now, True, "himalaya"),
+            MailEnvelope("c4", "Kanzlei <team@kanzlei.example>", "Kündigungsfrist läuft ab", self.now, True, "himalaya"),
+            # Bulk & Promo with time words -> MUST STAY BLOCKED!
+            MailEnvelope("b1", "Shop <newsletter@shop.example>", "Nur morgen 50% Rabatt!", self.now, True, "himalaya"),
+            MailEnvelope("p1", "Deals <deals@store.example>", "Morgen startet unser Sale - 30% Rabatt!", self.now, True, "himalaya"),
+            # Casual human mail without time/action cue (non-VIP) -> filtered as no-signal
+            MailEnvelope("n1", "Friend <friend@example.org>", "Einfach mal Hallo sagen", self.now, True, "himalaya"),
+        ]
+        findings, stats = analyze_comms_with_stats(mails=mails, events=[], now_dt=self.now)
+        titles = [f.title for f in findings]
+        self.assertEqual(len(findings), 6, titles)
+        self.assertTrue(any("Morgen Rasenmähen" in t for t in titles))
+        self.assertTrue(any("Schlüssel abholen" in t for t in titles))
+        self.assertTrue(any("Arzttermin" in t for t in titles))
+        self.assertTrue(any("Tischreservierung" in t for t in titles))
+        self.assertTrue(any("Zahlungserinnerung" in t for t in titles))
+        self.assertTrue(any("Kündigungsfrist" in t for t in titles))
+        self.assertFalse(any("Rabatt" in t or "Sale" in t or "Hallo" in t for t in titles))
+        self.assertEqual(stats.filtered_bulk, 1)
+        self.assertEqual(stats.filtered_no_signal, 2)
+        self.assertIn("2 no-signal", stats.format_summary())
+        self.assertIn("1 bulk/newsletter", stats.format_summary())
+
+    def test_v041_imap_idle_expunge_decrements_baseline_so_followup_mail_wakes(self):
+        import socket
+        import threading
+
+        self.assertTrue(is_expunge_line(b"* 10 EXPUNGE\r\n"))
+        self.assertFalse(is_expunge_line(b"* 10 EXISTS\r\n"))
+
+        client_sock, server_sock = socket.socketpair()
+        triggered = threading.Event()
+        sent_cmds: list[bytes] = []
+
+        class _ExpungeImap:
+            def __init__(self, _h: str, _p: int) -> None:
+                self._rfile = client_sock.makefile("rb")
+                self._n = 0
+
+            def login(self, _u: str, _pw: str):
+                return ("OK", [b"ok"])
+
+            def select(self, _mb: str = "INBOX", readonly: bool = False):
+                assert readonly is True
+                return ("OK", [b"10"])  # baseline starts at 10
+
+            def _new_tag(self) -> bytes:
+                self._n += 1
+                return f"E{self._n:03d}".encode("ascii")
+
+            def socket(self):
+                return client_sock
+
+            def send(self, data: bytes) -> None:
+                sent_cmds.append(data)
+                if b" ID (" in data:
+                    tag = data.split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" OK ID\r\n")
+                elif b"IDLE" in data:
+                    # Untagged OK before + idling, then delete 1 mail (* 10 EXPUNGE -> 9),
+                    # then new mail arrives (* 10 EXISTS -> 10 > 9 MUST wake!)
+                    server_sock.sendall(b"* OK still here\r\n+ idling\r\n* 10 EXPUNGE\r\n* 10 EXISTS\r\n")
+                elif b"DONE" in data:
+                    tag = sent_cmds[-2].split(b" ", 1)[0]
+                    server_sock.sendall(tag + b" OK IDLE done\r\n")
+
+            def readline(self) -> bytes:
+                return self._rfile.readline()
+
+            def noop(self):
+                return ("OK", [b"ok"])
+
+            def logout(self):
+                try:
+                    self._rfile.close()
+                except Exception:
+                    pass
+                return ("BYE", [b"bye"])
+
+        watcher = ImapIdleWatcher(
+            get_mail_config=lambda: MailConfig(enabled=True, realtime_idle=True, folder="INBOX"),
+            on_new_mail=triggered.set,
+            cred_resolver=lambda _c: (ImapCredentials("imap.example.org", 993, "u", "p", "env"), None),
+            imap_factory=_ExpungeImap,
+            debounce_seconds=0.0,
+            poll_slice_seconds=0.1,
+        )
+        try:
+            watcher.start()
+            self.assertTrue(
+                triggered.wait(timeout=3.0),
+                "IMAP IDLE failed to wake when * 10 EXPUNGE was followed by * 10 EXISTS",
+            )
+            watcher.stop()
+            if watcher._thread is not None:
+                watcher._thread.join(timeout=2.0)
+        finally:
+            for s in (client_sock, server_sock):
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

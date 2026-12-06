@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 _EXISTS_RE = re.compile(rb"^\*\s+(\d+)\s+EXISTS\b", re.IGNORECASE)
+_EXPUNGE_RE = re.compile(rb"^\*\s+(\d+)\s+EXPUNGE\b", re.IGNORECASE)
 _BYE_RE = re.compile(rb"^\*\s+BYE\b", re.IGNORECASE)
 
 
@@ -178,6 +179,11 @@ def parse_exists_count(line: bytes) -> Optional[int]:
         return int(m.group(1))
     except ValueError:
         return None
+
+
+def is_expunge_line(line: bytes) -> bool:
+    """Return True for ``* <seq> EXPUNGE`` (RFC 3501 mailbox shrink notification)."""
+    return bool(_EXPUNGE_RE.match((line or b"").strip()))
 
 
 class ImapIdleWatcher:
@@ -322,19 +328,40 @@ class ImapIdleWatcher:
                 tag = conn._new_tag()  # standard imaplib tag bytes
                 tag_bytes = tag if isinstance(tag, bytes) else str(tag).encode("ascii")
                 conn.send(tag_bytes + b" IDLE\r\n")
-                cont = conn.readline()
+                # Skip any untagged server lines (* EXPUNGE / * EXISTS / * OK) arriving before "+ idling"
+                cont = b""
+                pre_triggered = False
+                for _ in range(15):
+                    cont = conn.readline()
+                    if not cont:
+                        raise ConnectionError("IMAP connection closed before IDLE continuation")
+                    if cont.startswith(b"+"):
+                        break
+                    if _BYE_RE.match(cont.strip()):
+                        raise ConnectionError("IMAP server sent BYE before IDLE")
+                    if is_expunge_line(cont):
+                        last_exists = max(0, last_exists - 1)
+                        continue
+                    pre_exists = parse_exists_count(cont)
+                    if pre_exists is not None:
+                        if pre_exists > last_exists:
+                            pre_triggered = True
+                        last_exists = pre_exists
+                        continue
+                    if cont.startswith(tag_bytes):
+                        raise RuntimeError(f"Server rejected IMAP IDLE: {cont[:80]!r}")
                 if not cont.startswith(b"+"):
                     raise RuntimeError(f"Server rejected IMAP IDLE: {cont[:80]!r}")
 
                 idle_started = time.monotonic()
-                triggered = False
+                triggered = pre_triggered
                 server_bye = False
                 sock = conn.socket()
                 prev_timeout = sock.gettimeout() if sock is not None else 20.0
                 if sock is not None:
                     sock.settimeout(self._poll_slice_seconds)
                 try:
-                    while not stop_event.is_set():
+                    while not stop_event.is_set() and not triggered:
                         if (time.monotonic() - idle_started) >= self._renew_seconds:
                             break
                         try:
@@ -346,6 +373,10 @@ class ImapIdleWatcher:
                         if _BYE_RE.match(line.strip()):
                             server_bye = True
                             break
+                        if is_expunge_line(line):
+                            # RFC 3501: deleted/archived message shrinks mailbox count by 1
+                            last_exists = max(0, last_exists - 1)
+                            continue
                         new_count = parse_exists_count(line)
                         if new_count is not None:
                             if new_count > last_exists:
@@ -387,7 +418,7 @@ class ImapIdleWatcher:
                 pass
 
 
-def _send_imap_id_safe(conn: Any, *, version: str = "0.4.0") -> bool:
+def _send_imap_id_safe(conn: Any, *, version: str = "0.4.1") -> bool:
     """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open)."""
     if not (hasattr(conn, "_new_tag") and hasattr(conn, "send") and hasattr(conn, "readline")):
         return False

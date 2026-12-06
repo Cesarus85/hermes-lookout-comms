@@ -27,18 +27,43 @@ _BULK_SENDER_RE = re.compile(
 )
 
 # High-value transactional signals that override a noreply/automated sender.
+# Compound-safe German stems (no leading/trailing \b on long unambiguous stems) catch
+# words like Stromrechnung, Zahlungserinnerung, Terminbestätigung, Flugbuchung.
 _TRANSACTIONAL_URGENT_RE = re.compile(
-    r"\b(?:rechnung|mahnung|zahlungsaufforderung|flug|flight|boarding|check-?in|"
-    r"bahn|zug|ticket|buchung|booking|storniert|abgesagt|verschoben|rescheduled|"
-    r"cancelled|canceled|terminbestätigung|terminänderung|zustellung|abholung|paket)\b",
+    r"(?:rechnung|mahnung|zahlungsaufforderung|zahlungserinnerung|stornier|abgesagt|"
+    r"verschoben|terminbestätigung|terminänderung|terminabsage|zustellung|abholung|buchung|"
+    r"\b(?:flug|flight|boarding|check-?in|bahn|zug|ticket|booking|rescheduled|"
+    r"cancelled|canceled|paket)\b)",
     re.IGNORECASE,
 )
 
-# General actionable mail signals for human senders.
+# General actionable mail signals for human senders (incl. German compounds such as
+# Arzttermin, Zahnarzttermin, Terminvorschlag, Tischreservierung, Abgabefrist,
+# Kündigungsfrist, Geburtstagseinladung, Vertragsverlängerung).
 _ACTIONABLE_MAIL_RE = re.compile(
-    r"\b(?:frist|deadline|dringend|urgent|bitte\s+um|rückmeldung|rückruf|antwort|"
-    r"termin|treffen|meeting|einladung|invitation|vertrag|kündigung|angebot|freigabe|bestätigung|"
-    r"invoice|payment|action\s+required|please\s+confirm|follow-?up|appointment)\b",
+    r"(?:termin|frist|einladung|reservierung|erinnerung|kündigung|bestätigung|absage|"
+    r"vertrag|lieferung|bestellung|anmeldung|elternbrief|rückmeldung|rückruf|"
+    r"\b(?:deadline|dringend|urgent|wichtig|eilt|bitte\s+um|antwort|treffen|meeting|"
+    r"invitation|angebot|freigabe|fällig|aufgabe|erledigen|vergessen|todo|to-do|"
+    r"invoice|payment|action\s+required|please\s+confirm|follow-?up|appointment|reminder)\b)",
+    re.IGNORECASE,
+)
+
+# Concrete time/day/date cues for human (non-bulk, non-promo) senders, e.g. "Morgen Rasenmähen"
+# or "Freitag 16 Uhr Schlüssel abholen".
+_HUMAN_TIME_CUE_RE = re.compile(
+    r"(?:\b(?:heute|morgen|übermorgen|today|tomorrow|"
+    r"montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"nächste[nr]?\s+(?:woche|monat)|next\s+week)\b"
+    r"|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*uhr\b|\b\d{1,2}\.\d{1,2}\.(?:\d{2,4})?\b)",
+    re.IGNORECASE,
+)
+
+# Obvious marketing/promotional subject terms that suppress time-cue fallback on non-VIP mail.
+_PROMO_SUBJECT_RE = re.compile(
+    r"(?:rabatt|%\s*off|\bprozent\b|gutschein|\bsale\b|black\s+friday|cyber\s+monday|"
+    r"newsletter|gewinnspiel|werbung|sonderangebot|flash\s+deal|limited\s+time\s+offer|unsubscribe)",
     re.IGNORECASE,
 )
 
@@ -132,6 +157,26 @@ class CommsFinding:
         }
 
 
+@dataclass(frozen=True)
+class AnalyzeStats:
+    filtered_ignored: int = 0
+    filtered_bulk: int = 0
+    filtered_no_signal: int = 0
+    filtered_accepted_invite: int = 0
+
+    def format_summary(self) -> str:
+        parts: list[str] = []
+        if self.filtered_no_signal:
+            parts.append(f"{self.filtered_no_signal} no-signal")
+        if self.filtered_bulk:
+            parts.append(f"{self.filtered_bulk} bulk/newsletter")
+        if self.filtered_ignored:
+            parts.append(f"{self.filtered_ignored} ignored")
+        if self.filtered_accepted_invite:
+            parts.append(f"{self.filtered_accepted_invite} accepted-invite")
+        return ", ".join(parts)
+
+
 def analyze_comms(
     *,
     mails: Sequence[MailEnvelope],
@@ -143,10 +188,37 @@ def analyze_comms(
     now_dt: datetime | None = None,
 ) -> list[CommsFinding]:
     """Produce prioritized, deduplicated findings from read-only mails and events."""
+    findings, _stats = analyze_comms_with_stats(
+        mails=mails,
+        events=events,
+        min_buffer_minutes=min_buffer_minutes,
+        ignore_senders=ignore_senders,
+        vip_senders=vip_senders,
+        multi_account=multi_account,
+        now_dt=now_dt,
+    )
+    return findings
+
+
+def analyze_comms_with_stats(
+    *,
+    mails: Sequence[MailEnvelope],
+    events: Sequence[CalendarEvent],
+    min_buffer_minutes: int = 15,
+    ignore_senders: Iterable[str] = (),
+    vip_senders: Iterable[str] = (),
+    multi_account: bool = False,
+    now_dt: datetime | None = None,
+) -> tuple[list[CommsFinding], AnalyzeStats]:
+    """Produce prioritized findings plus transparent counts of why unread mails were filtered."""
     now = now_dt or datetime.now().astimezone()
     extra_ignores = tuple(s.strip().lower() for s in ignore_senders if str(s or "").strip())
     extra_vips = tuple(s.strip().lower() for s in vip_senders if str(s or "").strip())
     findings: list[CommsFinding] = []
+    f_ignored = 0
+    f_bulk = 0
+    f_no_signal = 0
+    f_accepted_inv = 0
 
     # 1. Cross-source Mail <-> Calendar clash / reschedule detection (highest priority!)
     matched_mail_keys: set[str] = set()
@@ -252,6 +324,7 @@ def analyze_comms(
             continue
         sender_low = mail.sender.lower()
         if any(ign in sender_low for ign in extra_ignores):
+            f_ignored += 1
             continue
 
         is_vip = any(vip in sender_low for vip in extra_vips)
@@ -259,15 +332,20 @@ def analyze_comms(
             is_bulk = bool(_BULK_SENDER_RE.search(sender_low))
             is_tx_urgent = bool(_TRANSACTIONAL_URGENT_RE.search(mail.subject))
             is_actionable = bool(_ACTIONABLE_MAIL_RE.search(mail.subject))
+            is_promo = bool(_PROMO_SUBJECT_RE.search(mail.subject))
+            is_human_time = (not is_bulk) and (not is_promo) and bool(_HUMAN_TIME_CUE_RE.search(mail.subject))
             if is_bulk and not is_tx_urgent:
+                f_bulk += 1
                 continue
-            if not (is_tx_urgent or is_actionable):
+            if not (is_tx_urgent or is_actionable or is_human_time):
+                f_no_signal += 1
                 continue
 
         is_invite = bool(_INVITE_MAIL_RE.search(mail.subject))
         cal_match = _match_invite_in_calendar(mail.subject, events) if is_invite else None
         if cal_match is not None and cal_match.response_status == "accepted":
             # Already present AND confirmed/accepted in calendar -> zero duplicate noise!
+            f_accepted_inv += 1
             continue
 
         is_appointment = bool(_APPOINTMENT_MAIL_RE.search(mail.subject))
@@ -299,7 +377,12 @@ def analyze_comms(
             priority="high" if is_vip else "normal",
         ))
 
-    return findings
+    return findings, AnalyzeStats(
+        filtered_ignored=f_ignored,
+        filtered_bulk=f_bulk,
+        filtered_no_signal=f_no_signal,
+        filtered_accepted_invite=f_accepted_inv,
+    )
 
 
 def suggest_vip_candidates(
