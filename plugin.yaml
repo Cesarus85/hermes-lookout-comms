@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-lookout-comms
-version: "1.0.0"
+version: "1.1.0"
 label: "Hermes Lookout Mail & Calendar"
 description: >-
   Strictly read-only Email & Calendar companion plugin for Hermes Agent and
@@ -59,6 +59,10 @@ config_schema:
     type: number
     default: 0.5
     description: "Background scan cadence in hours (>= 0.25, e.g. 0.5 = 30 min)"
+  degraded_alert_threshold:
+    type: integer
+    default: 3
+    description: "Consecutive per-source failures before emitting a single degraded health alert (0 = disabled)"
   mail:
     type: object
     description: "Read-only mail settings (enabled, backend: auto|imap|himalaya|gog, account, accounts, folder, lookback_hours, realtime_idle, llm_triage [default false], max_llm_triage_per_scan [1..20, default 5], vip_senders, ignore_senders)."

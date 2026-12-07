@@ -68,6 +68,7 @@ class CommsConfig:
     interval_hours: float = 0.5
     min_idle_hours: float = 0.25
     max_findings_per_scan: int = 5
+    degraded_alert_threshold: int = 3  # Consecutive per-source failures before emitting 1 health alert (0 = disabled)
     mail: MailConfig = field(default_factory=MailConfig)
     calendar: CalendarConfig = field(default_factory=CalendarConfig)
 
@@ -239,6 +240,7 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
         interval_hours=_as_float(data.get("interval_hours"), 0.5, minimum=0.25, maximum=168.0),
         min_idle_hours=_as_float(data.get("min_idle_hours"), 0.25, minimum=0.05, maximum=48.0),
         max_findings_per_scan=_as_int(data.get("max_findings_per_scan"), 5, minimum=1, maximum=25),
+        degraded_alert_threshold=_as_int(data.get("degraded_alert_threshold"), 3, minimum=0, maximum=50),
         mail=mail_cfg,
         calendar=cal_cfg,
     )
@@ -250,6 +252,7 @@ def read_comms_config_from_ctx(ctx: Any) -> CommsConfig:
         "interval_hours": ctx.get_config("interval_hours", 0.5),
         "min_idle_hours": ctx.get_config("min_idle_hours", 0.25),
         "max_findings_per_scan": ctx.get_config("max_findings_per_scan", 5),
+        "degraded_alert_threshold": ctx.get_config("degraded_alert_threshold", 3),
         "mail": ctx.get_config("mail", {}),
         "calendar": ctx.get_config("calendar", {}),
     })

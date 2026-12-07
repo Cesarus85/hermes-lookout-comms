@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 from typing import Any, Callable, Optional
 
 from .analyzer import CommsFinding, analyze_comms_with_stats, suggest_vip_candidates
@@ -32,6 +33,42 @@ class CommsScanResult:
     triage_cache_hits: int = 0
     triage_promoted: int = 0
     triage_skipped_cap: int = 0
+    degraded_sources: tuple[str, ...] = ()
+
+
+_UNCONFIGURED_ERROR_MARKERS = (
+    "not signed in",
+    "no email backend configured",
+    "no calendar backend configured",
+    "missing profile secrets",
+    "no ics files",
+    "binary not found",
+    "not configured",
+)
+
+_SOURCE_HEALTH_META: dict[str, tuple[str, str]] = {
+    "mail": (
+        "Email",
+        "Run `/comms doctor` to verify IMAP credentials (`LOOKOUT_IMAP_*`) or mail backend connectivity.",
+    ),
+    "calendar": (
+        "Calendar",
+        "Run `/comms doctor` or re-authenticate via `hermes auth add hermes-lookout-comms:google-calendar`.",
+    ),
+    "ai_triage": (
+        "AI Header Triage",
+        "Check `auxiliary.lookout_mail_triage` model configuration or run `/comms triage status`.",
+    ),
+}
+
+
+def _is_unconfigured_source_error(backend: str, error: Optional[str], *, ever_succeeded: bool) -> bool:
+    if backend in {"none", "disabled"}:
+        return True
+    if not error or ever_succeeded:
+        return False
+    low = error.lower()
+    return any(marker in low for marker in _UNCONFIGURED_ERROR_MARKERS)
 
 
 class CommsController:
@@ -118,6 +155,7 @@ class CommsController:
         triage_cache_hits = 0
         triage_promoted = 0
         triage_skipped_cap = 0
+        triage_errors: list[str] = []
         if cfg.mail.llm_triage and analyze_stats.ambiguous_human_mails:
             if self._llm_triage_caller is not None:
                 triage_res = run_stage2_llm_triage(
@@ -133,9 +171,12 @@ class CommsController:
                 triage_promoted = len(triage_res.findings)
                 triage_skipped_cap = triage_res.skipped_cap
                 findings.extend(triage_res.findings)
+                triage_errors.extend(triage_res.errors)
                 errors.extend(triage_res.errors)
             else:
-                errors.append("AI triage enabled, but host ctx.llm is unavailable in this context.")
+                msg = "AI triage enabled, but host ctx.llm is unavailable in this context."
+                triage_errors.append(msg)
+                errors.append(msg)
 
         new_items: list[CommsFinding] = []
         emitted_count = 0
@@ -176,6 +217,22 @@ class CommsController:
                 now_ts=now_ts,
             )
 
+        # ── Per-source degraded health tracking & auto-heal (v1.1) ────────
+        health_new, health_emitted, health_resolved, degraded_sources = self._update_source_health(
+            cfg=cfg,
+            mail_backend=mail_backend,
+            mail_err=mail_err,
+            cal_backend=cal_backend,
+            cal_err=cal_err,
+            triage_attempted=bool(cfg.mail.llm_triage and analyze_stats.ambiguous_human_mails),
+            triage_calls=triage_calls,
+            triage_errors=triage_errors,
+            now_ts=now_ts,
+        )
+        new_items.extend(health_new)
+        emitted_count += health_emitted
+        resolved_count += health_resolved
+
         return CommsScanResult(
             mail_backend=mail_backend,
             mail_count=len(mails),
@@ -191,7 +248,117 @@ class CommsController:
             triage_cache_hits=triage_cache_hits,
             triage_promoted=triage_promoted,
             triage_skipped_cap=triage_skipped_cap,
+            degraded_sources=tuple(degraded_sources),
         )
+
+    def _update_source_health(
+        self,
+        *,
+        cfg: CommsConfig,
+        mail_backend: str,
+        mail_err: Optional[str],
+        cal_backend: str,
+        cal_err: Optional[str],
+        triage_attempted: bool,
+        triage_calls: int,
+        triage_errors: list[str],
+        now_ts: int,
+    ) -> tuple[list[CommsFinding], int, int, list[str]]:
+        """Track consecutive per-source failures, alert once at threshold, auto-heal on recovery."""
+        threshold = int(cfg.degraded_alert_threshold)
+        checks: list[tuple[str, str, Optional[str]]] = []
+        if cfg.mail.enabled and mail_backend not in {"disabled", "none"}:
+            checks.append(("mail", mail_backend, mail_err))
+        if cfg.calendar.enabled and cal_backend not in {"disabled", "none"}:
+            checks.append(("calendar", cal_backend, cal_err))
+        if cfg.mail.llm_triage and triage_attempted:
+            if triage_errors:
+                checks.append(("ai_triage", "llm", "; ".join(triage_errors)))
+            elif triage_calls > 0:
+                checks.append(("ai_triage", "llm", None))
+
+        alert_findings: list[CommsFinding] = []
+        emitted = 0
+        resolved = 0
+        degraded_labels: list[str] = []
+
+        for source_name, backend, err in checks:
+            if err is None:
+                prev_fp = self._store.record_source_ok(source_name, now_ts=now_ts)
+                if prev_fp:
+                    self._store.mark_resolved_by_fingerprints([prev_fp], now_ts=now_ts)
+                    if self._emit_resolve is not None:
+                        try:
+                            self._emit_resolve({
+                                "fingerprints": [prev_fp],
+                                "reason": f"source_recovered:{source_name}",
+                            })
+                        except Exception:
+                            pass
+                    resolved += 1
+                continue
+
+            existing = self._store.get_source_health(source_name)
+            ever_ok = bool(existing and existing.get("last_ok_at"))
+            if _is_unconfigured_source_error(backend, err, ever_succeeded=ever_ok):
+                continue
+
+            row = self._store.record_source_failure(source_name, err, now_ts=now_ts)
+            failures = int(row.get("consecutive_failures") or 0)
+            already_alerted = bool(str(row.get("alert_fingerprint") or "").strip())
+            if threshold > 0:
+                suffix = ", alerted" if already_alerted else ""
+                degraded_labels.append(f"{source_name} ({failures}/{threshold}{suffix})")
+            else:
+                degraded_labels.append(f"{source_name} ({failures}× failed)")
+
+            if threshold <= 0 or failures < threshold or already_alerted:
+                continue
+
+            label, hint = _SOURCE_HEALTH_META.get(
+                source_name,
+                (source_name, "Run `/comms doctor` to inspect the degraded source."),
+            )
+            first_failed_at = int(row.get("first_failed_at") or now_ts)
+            fp = hashlib.sha256(
+                f"source_health:{source_name}:{first_failed_at}".encode("utf-8")
+            ).hexdigest()[:32]
+            err_short = str(err).strip()[:160]
+            finding = CommsFinding(
+                fingerprint=fp,
+                source="source_health",
+                title=f"Source degraded: {label} ({failures}× failed)",
+                reason=f"{label} check failed {failures} consecutive time(s). Last error: {err_short}",
+                suggested_action=hint,
+                match_text=f"source degraded {source_name} {label} {err_short}",
+                priority="high",
+                source_key=f"health:{source_name}",
+            )
+            should_emit = cfg.is_active and self._emit_finding is not None
+            row_id = self._store.record_if_new(
+                fingerprint=finding.fingerprint,
+                source=finding.source,
+                title=finding.title,
+                reason=finding.reason,
+                suggested_action=finding.suggested_action,
+                emitted=should_emit,
+                source_key=finding.source_key,
+                expires_at=None,
+                now_ts=now_ts,
+            )
+            if row_id is not None:
+                alert_findings.append(finding)
+            if cfg.is_active:
+                if self._emit_finding is not None:
+                    try:
+                        self._emit_finding(finding.to_event_payload())
+                        emitted += 1
+                    except Exception:
+                        pass
+                self._store.mark_source_alerted(source_name, alert_fingerprint=fp, now_ts=now_ts)
+                degraded_labels[-1] = f"{source_name} ({failures}/{threshold}, alerted)"
+
+        return alert_findings, emitted, resolved, degraded_labels
 
     def _auto_resolve_completed(
         self,
@@ -313,7 +480,70 @@ class CommsController:
             return f"Scan interval set to **`{hours}h`** ({mins} min)."
         if sub == "doctor":
             return self.format_doctor()
+        if sub == "health":
+            return self._handle_health(tokens[1:])
         return self._format_help()
+
+    def _handle_health(self, args: list[str]) -> str:
+        cfg = self._get_config()
+        if not args or args[0].lower() in {"status", "show", "list"}:
+            return self._format_health_detail(cfg)
+        sub = args[0].lower()
+        if sub == "reset":
+            cleared = self._store.clear_source_health()
+            return f"Reset source health counters ({cleared} tracked source(s) cleared)."
+        if sub == "threshold":
+            if len(args) < 2:
+                cur = "off" if cfg.degraded_alert_threshold == 0 else f"{cfg.degraded_alert_threshold} consecutive failure(s)"
+                return f"Current degraded alert threshold: `{cur}` (usage: `/comms health threshold <0..50>`)."
+            raw = args[1].strip().lower()
+            if raw in {"off", "0", "none"}:
+                self._set_config("degraded_alert_threshold", 0)
+                return "Degraded source health alerts are now **disabled** (`0`)."
+            if not raw.isdigit() or not (1 <= int(raw) <= 50):
+                return "Please provide an integer between `0` (disabled) and `50`."
+            val = int(raw)
+            self._set_config("degraded_alert_threshold", val)
+            return f"Degraded source health alert threshold set to **`{val}` consecutive failure(s)**."
+        return "Usage: `/comms health [status | threshold <0..50> | reset]`"
+
+    def _format_health_summary(self, cfg: CommsConfig) -> str:
+        rows = self._store.list_source_health()
+        thr = cfg.degraded_alert_threshold
+        if not rows:
+            return f"ok (no failures; alert threshold={thr if thr else 'off'})"
+        degraded = [r for r in rows if int(r.get("consecutive_failures") or 0) > 0]
+        if not degraded:
+            names = ", ".join(str(r["source_name"]) for r in rows)
+            return f"all ok ({names}; alert threshold={thr if thr else 'off'})"
+        parts = []
+        for r in degraded:
+            fails = int(r["consecutive_failures"])
+            alerted = ", alerted" if str(r.get("alert_fingerprint") or "").strip() else ""
+            ratio = f"{fails}/{thr}" if thr > 0 else f"{fails}×"
+            parts.append(f"{r['source_name']}=degraded ({ratio}{alerted})")
+        return ", ".join(parts)
+
+    def _format_health_detail(self, cfg: CommsConfig) -> str:
+        rows = self._store.list_source_health()
+        thr = cfg.degraded_alert_threshold
+        lines = [
+            f"**Source Health** (alert threshold: `{'off' if thr == 0 else f'{thr} consecutive failures'}`)",
+        ]
+        if not rows:
+            lines.append("- No scans recorded yet. Run `/comms scan` to initialize source health.")
+            return "\n".join(lines)
+        for r in rows:
+            src = str(r["source_name"])
+            fails = int(r.get("consecutive_failures") or 0)
+            last_ok = format_timestamp(int(r["last_ok_at"])) if r.get("last_ok_at") else "never"
+            if fails == 0:
+                lines.append(f"- `{src}`: **ok** (last clean scan: {last_ok})")
+            else:
+                alerted = " · **alert active**" if str(r.get("alert_fingerprint") or "").strip() else ""
+                err = str(r.get("last_error") or "unknown error")
+                lines.append(f"- `{src}`: **degraded** ({fails}× failed{alerted}, last ok: {last_ok}) — `{err}`")
+        return "\n".join(lines)
 
     def _trigger_realtime_sync(self) -> None:
         if self._sync_realtime is not None:
@@ -634,6 +864,7 @@ class CommsController:
             f"- Stage 2 AI header triage (opt-in): `{triage_desc}`",
             f"- Realtime email (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
             f"- Calendar (read-only): `{'on' if cfg.calendar.enabled else 'off'}` (backend={cfg.calendar.backend}, calendars=[{cal_ids}], lookahead={cfg.calendar.lookahead_hours}h)",
+            f"- Source health: `{self._format_health_summary(cfg)}`",
             f"- Recorded findings: `{self._store.count_findings()}` | Fallback interval: `{cfg.interval_hours}h`",
         ])
 
@@ -654,6 +885,8 @@ class CommsController:
             f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-lookout`: `{res.emitted_count}` "
             f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}{filtered_part}{triage_part}",
         ]
+        if res.degraded_sources:
+            lines.append("- Source health (degraded): `" + ", ".join(res.degraded_sources) + "`")
         if res.errors:
             lines.append("- Notes: " + " | ".join(res.errors))
         for f in res.new_findings:
@@ -697,6 +930,7 @@ class CommsController:
             f"  sender_rules:          vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}",
             f"  ai_header_triage:      {'on' if cfg.mail.llm_triage else 'off'} (headers-only From+Subject, max={cfg.mail.max_llm_triage_per_scan}/scan, cached={self._store.count_triage_cache()}, ctx.llm={'ready' if self._has_llm_provider() else 'unavailable'})",
             f"  cal_backends_found:    google_oauth=hermes-managed (`hermes auth add hermes-lookout-comms:google-calendar`, ids={list(cfg.calendar.calendar_ids)}), ics_url_secret={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
+            f"  source_health:         {self._format_health_summary(cfg)}",
             f"  write_permissions:     NONE (strictly read-only: never sends mail, never sets \\Seen, never edits events)",
             f"  credentials_boundary:  Hermes secret_scope & managed oauth only (zero direct token/keychain/config file reads)",
             f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json, auth.json untouched)",
@@ -732,6 +966,7 @@ class CommsController:
             "- `/comms realtime <on|off|status>` — realtime email via `IMAP IDLE` (`EXAMINE INBOX`, read-only)",
             "- `/comms triage <on|off|status|limit <1..20>|clear-cache>` — optional Stage 2 AI header triage (`From` + `Subject` only, default `off`)",
             "- `/comms interval <hours>` — set fallback scan interval (e.g. `0.5` = 30 min)",
+            "- `/comms health [status|threshold <0..50>|reset]` — inspect per-source degraded failure counters & alert threshold",
             "- `/comms doctor` — inspect detected backends & read-only guarantees",
         ])
 
@@ -741,6 +976,8 @@ class CommsController:
         sub = parser.add_subparsers(dest="comms_cmd")
         sub.add_parser("status", help="Show hermes-lookout-comms status")
         sub.add_parser("doctor", help="Inspect available read-only mail/calendar backends")
+        p_hlth = sub.add_parser("health", help="Inspect/configure per-source degraded health alerts")
+        p_hlth.add_argument("args", nargs="*")
         sub.add_parser("scan", help="Run a read-only mail & calendar scan immediately")
         sub.add_parser("inbox", help="Show recorded mail/calendar findings")
         p_warm = sub.add_parser("warmup", help="Suggest VIP candidates from recent envelope headers (read-only, 0 tokens)")
@@ -769,6 +1006,9 @@ class CommsController:
             return 0
         if cmd == "doctor":
             print(self.format_doctor())
+            return 0
+        if cmd == "health":
+            print(self._handle_health([str(a) for a in getattr(args, "args", [])]))
             return 0
         if cmd == "scan":
             print(self.format_scan(self.run_scan(force=True)))

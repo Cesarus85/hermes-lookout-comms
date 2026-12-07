@@ -44,6 +44,16 @@ CREATE TABLE IF NOT EXISTS triage_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_comms_triage_cache_time
     ON triage_cache (created_at);
+CREATE TABLE IF NOT EXISTS source_health (
+    source_name TEXT PRIMARY KEY,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    first_failed_at INTEGER,
+    last_failed_at INTEGER,
+    last_ok_at INTEGER,
+    alert_fingerprint TEXT NOT NULL DEFAULT '',
+    alerted_at INTEGER
+);
 """
 
 
@@ -239,6 +249,26 @@ class CommsStore:
                 conn.execute("ROLLBACK")
                 raise
 
+    def mark_resolved_by_fingerprints(self, fingerprints: Sequence[str], *, now_ts: Optional[int] = None) -> int:
+        fps = sorted({str(fp or "").strip() for fp in fingerprints if str(fp or "").strip()})
+        if not fps:
+            return 0
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                placeholders = ",".join("?" for _ in fps)
+                cur = conn.execute(
+                    f"UPDATE findings SET resolved_at = ? WHERE resolved_at IS NULL AND fingerprint IN ({placeholders})",
+                    [now, *fps],
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def list_findings(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
@@ -350,6 +380,150 @@ class CommsStore:
         with self._lock:
             conn = self._connect()
             return int(conn.execute("SELECT COUNT(*) FROM triage_cache").fetchone()[0])
+
+    # ── Per-source degraded health tracking (v1.1) ────────────────────────
+
+    def get_source_health(self, source_name: str) -> Optional[dict[str, Any]]:
+        key = str(source_name or "").strip().lower()[:64]
+        if not key:
+            return None
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT * FROM source_health WHERE source_name = ?",
+                (key,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def record_source_failure(
+        self,
+        source_name: str,
+        error: str,
+        *,
+        now_ts: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Increment consecutive failure count for *source_name* and return updated row."""
+        key = str(source_name or "").strip().lower()[:64]
+        now = int(time.time() if now_ts is None else now_ts)
+        err = str(error or "unknown error").strip()[:280]
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                prev = conn.execute(
+                    "SELECT * FROM source_health WHERE source_name = ?",
+                    (key,),
+                ).fetchone()
+                if prev is None:
+                    failures = 1
+                    first_failed = now
+                    last_ok = None
+                    alert_fp = ""
+                    alerted_at = None
+                else:
+                    prev_fail = int(prev["consecutive_failures"] or 0)
+                    failures = prev_fail + 1
+                    first_failed = int(prev["first_failed_at"]) if (prev_fail > 0 and prev["first_failed_at"]) else now
+                    last_ok = prev["last_ok_at"]
+                    alert_fp = str(prev["alert_fingerprint"] or "") if prev_fail > 0 else ""
+                    alerted_at = prev["alerted_at"] if prev_fail > 0 else None
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO source_health
+                        (source_name, consecutive_failures, last_error, first_failed_at,
+                         last_failed_at, last_ok_at, alert_fingerprint, alerted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (key, failures, err, first_failed, now, last_ok, alert_fp, alerted_at),
+                )
+                row = conn.execute(
+                    "SELECT * FROM source_health WHERE source_name = ?",
+                    (key,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return dict(row) if row is not None else {}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_source_alerted(
+        self,
+        source_name: str,
+        *,
+        alert_fingerprint: str,
+        now_ts: Optional[int] = None,
+    ) -> None:
+        key = str(source_name or "").strip().lower()[:64]
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE source_health
+                    SET alert_fingerprint = ?, alerted_at = ?
+                    WHERE source_name = ?
+                    """,
+                    (str(alert_fingerprint or "")[:64], now, key),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def record_source_ok(
+        self,
+        source_name: str,
+        *,
+        now_ts: Optional[int] = None,
+    ) -> Optional[str]:
+        """Reset failure streak on clean scan; return previous alert_fingerprint if one was active."""
+        key = str(source_name or "").strip().lower()[:64]
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                prev = conn.execute(
+                    "SELECT alert_fingerprint FROM source_health WHERE source_name = ?",
+                    (key,),
+                ).fetchone()
+                prev_alert_fp = str(prev["alert_fingerprint"] or "").strip() if prev is not None else ""
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO source_health
+                        (source_name, consecutive_failures, last_error, first_failed_at,
+                         last_failed_at, last_ok_at, alert_fingerprint, alerted_at)
+                    VALUES (?, 0, '', NULL, NULL, ?, '', NULL)
+                    """,
+                    (key, now),
+                )
+                conn.execute("COMMIT")
+                return prev_alert_fp or None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_source_health(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT * FROM source_health ORDER BY source_name ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def clear_source_health(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM source_health")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
 
 def format_timestamp(ts: int) -> str:

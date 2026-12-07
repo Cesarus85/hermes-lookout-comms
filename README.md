@@ -22,7 +22,7 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
 
 ---
 
-## 2-Stage Hybrid Detection Architecture (`v1.0.0`)
+## 2-Stage Hybrid Detection Architecture (`v1.1.0`)
 
 `hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters or obvious signals:
 
@@ -191,7 +191,8 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 | `/comms mail accounts [list\|add <name>\|remove <name>\|clear]` | Monitor multiple email accounts in parallel (adds `[account]` tags & per-account IDLE) |
 | `/comms calendar <on\|off\|list\|add <id>\|remove <id>\|discover>` | Manage calendars or discover readable Google Calendars via read-only GET |
 | `/comms interval <hours>` | Set fallback polling interval (`0.25` to `168` hours, default `0.5` = 30 min) |
-| `/comms doctor` | Verify detected backends, Stage 2 `ctx.llm` readiness, read-only guarantees & zero-residue status |
+| `/comms health [status\|threshold <0..50>\|reset]` | Inspect per-source degraded failure counters (`mail`, `calendar`, `ai_triage`) and configure the consecutive-failure alert threshold (default `3`, auto-heals on recovery) |
+| `/comms doctor` | Verify detected backends, source health, Stage 2 `ctx.llm` readiness, read-only guarantees & zero-residue status |
 
 ### Security & Data Disclosure
 
