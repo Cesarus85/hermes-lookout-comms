@@ -3,7 +3,7 @@
 #   hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-lookout-comms/main/hermes-pack-comms.yaml
 pack_version: 1
 name: hermes-lookout-comms-pack
-version: "1.1.0"
+version: "1.1.1"
 author: "Stefan Maier (Cesarus85)"
 description: >-
   Complete Hermes Lookout bundle: cleanly toggleable zero-residue proactive
@@ -15,4 +15,4 @@ plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
     ref: "b47e2c1c960ad5755fd0b60a6b52b475b7cc407e"
   - repo: https://github.com/Cesarus85/hermes-lookout-comms
-    ref: "d28b8ea741a2255746a564ed7f051d5ed763b63f"
+    ref: "1090b9d6feea04d2e51664ac9a6cb16f35e8c750"
