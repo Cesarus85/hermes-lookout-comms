@@ -74,7 +74,7 @@ def _read_single_account_mail(
     if not order:
         return [], "none", "No email backend configured/found (himalaya, gog, or LOOKOUT_IMAP_*)."
 
-    last_err: Optional[str] = None
+    errors: list[str] = []
     for backend in order:
         if backend == "imap":
             items, err = read_mail_imap(cfg, now_dt=now, env=environ)
@@ -88,9 +88,9 @@ def _read_single_account_mail(
             label = cfg.account.strip() or "default"
             tagged = [replace(m, account_label=label) for m in items]
             return tagged, backend, None
-        last_err = f"{backend}: {err}"
+        errors.append(f"{backend}: {err}")
 
-    return [], order[0], last_err
+    return [], order[0], (" | ".join(errors) if errors else None)
 
 
 def read_unread_mail(

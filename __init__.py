@@ -14,8 +14,13 @@ import threading
 from typing import Any
 
 from .commands import CommsController
-from .config import CommsConfig, read_comms_config_from_ctx
-from .imap_idle import MultiImapIdleManager
+from .config import (
+    CommsConfig,
+    read_comms_config_from_ctx,
+    resolve_profile_home,
+    run_in_profile_secret_scope,
+)
+from .imap_idle import MultiImapIdleManager, resolve_imap_credentials
 from .llm_triage import (
     TRIAGE_INSTRUCTIONS,
     TRIAGE_SYSTEM_PROMPT,
@@ -33,7 +38,7 @@ from .tools import (
     build_comms_rules_handler,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 
 def _start_periodic_poller(
@@ -68,6 +73,10 @@ def _start_periodic_poller(
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
     store = CommsStore()
+    profile_home = resolve_profile_home()
+
+    def _in_scope(fn: Any) -> Any:
+        return run_in_profile_secret_scope(fn, profile_home=profile_home)
 
     def _get_config() -> CommsConfig:
         return read_comms_config_from_ctx(ctx)
@@ -101,11 +110,12 @@ def register(ctx: Any) -> None:
 
     def _on_realtime_new_mail() -> None:
         if controller_holder:
-            controller_holder[0].run_idle_tick()
+            _in_scope(controller_holder[0].run_idle_tick)
 
     idle_manager = MultiImapIdleManager(
         get_mail_config=lambda: _get_config().mail,
         on_new_mail=_on_realtime_new_mail,
+        cred_resolver=lambda mcfg: _in_scope(lambda: resolve_imap_credentials(mcfg)),
     )
 
     def _sync_realtime() -> None:
@@ -158,6 +168,7 @@ def register(ctx: Any) -> None:
         idle_snapshots_provider=idle_manager.snapshots,
         llm_triage_caller=_llm_triage_caller if _has_llm_provider() else None,
         has_llm_provider=_has_llm_provider,
+        scope_runner=_in_scope,
     )
     controller_holder.append(controller)
 

@@ -138,7 +138,7 @@ def read_upcoming_events(
             ),
         )
 
-    last_err: Optional[str] = None
+    errors: list[str] = []
     for backend in order:
         if backend == "ics":
             events, err = read_calendar_ics(cfg, now_dt=now, env=env)
@@ -150,9 +150,9 @@ def read_upcoming_events(
             continue
         if err is None:
             return events, backend, None
-        last_err = f"{backend}: {err}"
+        errors.append(f"{backend}: {err}")
 
-    return [], order[0], last_err
+    return [], order[0], (" | ".join(errors) if errors else None)
 
 
 def read_calendar_google_oauth(

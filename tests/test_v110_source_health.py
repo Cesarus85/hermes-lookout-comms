@@ -316,6 +316,85 @@ class TestV110SourceHealth(unittest.TestCase):
         self.assertIn("Reset", ctrl.handle_slash("health reset"))
         self.assertEqual(self.store.list_source_health(), [])
 
+    def test_v111_multiplex_secret_scope_binds_and_resets_cleanly(self) -> None:
+        from types import ModuleType
+        from hermes_lookout_comms_v110_test.config import run_in_profile_secret_scope
+
+        events: list[tuple] = []
+        state = {"multiplex": True, "bound": None}
+
+        fake_agent = ModuleType("agent")
+        fake_ss = ModuleType("agent.secret_scope")
+        fake_ss.is_multiplex_active = lambda: state["multiplex"]
+        fake_ss.current_secret_scope = lambda: state["bound"]
+        fake_ss.build_profile_secret_scope = lambda home: {"LOOKOUT_GOOGLE_CLIENT_ID": f"cid:{home.name}"}
+
+        def _set(mapping, *, profile_home=None):
+            events.append(("set_secret", dict(mapping), profile_home))
+            state["bound"] = mapping
+            return "sec_tok"
+
+        def _reset(tok):
+            events.append(("reset_secret", tok))
+            state["bound"] = None
+
+        fake_ss.set_secret_scope = _set
+        fake_ss.reset_secret_scope = _reset
+
+        fake_hc = ModuleType("hermes_constants")
+        fake_hc.get_hermes_home = lambda: self.tmp_dir / "ares"
+        fake_hc.set_hermes_home_override = lambda h: (events.append(("set_home", str(h))) or "home_tok")
+        fake_hc.reset_hermes_home_override = lambda tok: events.append(("reset_home", tok))
+
+        saved = {k: sys.modules.get(k) for k in ("agent", "agent.secret_scope", "hermes_constants")}
+        sys.modules["agent"] = fake_agent
+        sys.modules["agent.secret_scope"] = fake_ss
+        sys.modules["hermes_constants"] = fake_hc
+        try:
+            # 1. Unscoped under multiplex -> binds & resets cleanly
+            got = run_in_profile_secret_scope(lambda: state["bound"]["LOOKOUT_GOOGLE_CLIENT_ID"], profile_home=self.tmp_dir / "ares")
+            self.assertEqual(got, "cid:ares")
+            self.assertIsNone(state["bound"])
+            self.assertEqual([e[0] for e in events], ["set_home", "set_secret", "reset_secret", "reset_home"])
+
+            # 2. Exception still resets scope & home cleanly
+            events.clear()
+            with self.assertRaises(RuntimeError):
+                run_in_profile_secret_scope(lambda: (_ for _ in ()).throw(RuntimeError("boom")), profile_home=self.tmp_dir / "ares")
+            self.assertIsNone(state["bound"])
+            self.assertEqual([e[0] for e in events], ["set_home", "set_secret", "reset_secret", "reset_home"])
+
+            # 3. Already scoped -> pass-through without rebinding
+            events.clear()
+            state["bound"] = {"EXISTING": "1"}
+            res = run_in_profile_secret_scope(lambda: "already_ok", profile_home=self.tmp_dir / "ares")
+            self.assertEqual(res, "already_ok")
+            self.assertEqual(events, [])
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+    def test_v111_calendar_preserves_google_oauth_error_when_gog_fallback_also_fails(self) -> None:
+        from unittest.mock import patch
+        from hermes_lookout_comms_v110_test import calendar_reader as cr
+        from hermes_lookout_comms_v110_test.config import CalendarConfig
+
+        cal_cfg = CalendarConfig(enabled=True, backend="auto", calendar_ids=("primary",))
+        with patch.object(cr, "find_binary", return_value="/usr/local/bin/gog"), \
+             patch.object(cr, "read_calendar_google_oauth", return_value=([], "OAuth refresh failed (HTTP 401)")), \
+             patch.object(cr, "read_calendar_gog", return_value=([], "missing --account")):
+            events, backend, err = cr.read_upcoming_events(cal_cfg, now_dt=self.clock, env={})
+
+        self.assertEqual(events, [])
+        self.assertEqual(backend, "google_oauth")
+        self.assertIsNotNone(err)
+        self.assertIn("google_oauth: OAuth refresh failed (HTTP 401)", err)
+        self.assertIn("gog: missing --account", err)
+        self.assertLess(err.index("google_oauth:"), err.index("gog:"))
+
 
 if __name__ == "__main__":
     unittest.main()

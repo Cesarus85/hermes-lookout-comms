@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+from pathlib import Path
 import re
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 VALID_MODES = frozenset({"off", "shadow", "active"})
 VALID_MAIL_BACKENDS = frozenset({"auto", "himalaya", "gog", "imap"})
@@ -86,6 +87,75 @@ class CommsConfig:
 
 
 _ACCT_SUFFIX_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def resolve_profile_home() -> Optional[Path]:
+    """Capture the active profile's ``HERMES_HOME`` via Hermes's public ``hermes_constants`` API."""
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home())
+    except Exception:
+        raw = str(os.environ.get("HERMES_HOME") or "").strip()
+        return Path(raw).expanduser() if raw else None
+
+
+def run_in_profile_secret_scope(
+    fn: Callable[[], Any],
+    *,
+    profile_home: Optional[Path] = None,
+) -> Any:
+    """Run *fn* inside this profile's Hermes secret scope when executing in a background
+    thread or unscoped callback under ``gateway.multiplex_profiles: true``.
+
+    Uses strictly Hermes's official public ``agent.secret_scope`` and ``hermes_constants``
+    APIs — never reads ``.env`` files directly and never mutates ``os.environ``.
+    """
+    try:
+        from agent.secret_scope import (
+            build_profile_secret_scope,
+            current_secret_scope,
+            is_multiplex_active,
+            reset_secret_scope,
+            set_secret_scope,
+        )
+    except Exception:
+        return fn()
+
+    try:
+        if not is_multiplex_active() or current_secret_scope() is not None:
+            return fn()
+    except Exception:
+        return fn()
+
+    home = profile_home if profile_home is not None else resolve_profile_home()
+    if home is None:
+        return fn()
+
+    home_tok = None
+    reset_home_fn: Optional[Callable[[Any], None]] = None
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        home_tok = set_hermes_home_override(home)
+        reset_home_fn = reset_hermes_home_override
+    except Exception:
+        home_tok = None
+
+    sec_tok = None
+    try:
+        secrets = build_profile_secret_scope(home)
+        sec_tok = set_secret_scope(secrets, profile_home=str(home))
+        return fn()
+    finally:
+        if sec_tok is not None:
+            try:
+                reset_secret_scope(sec_tok)
+            except Exception:
+                pass
+        if home_tok is not None and reset_home_fn is not None:
+            try:
+                reset_home_fn(home_tok)
+            except Exception:
+                pass
 
 
 def get_profile_secret(name: str, *, environ: Optional[Mapping[str, str]] = None) -> str:

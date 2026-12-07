@@ -10,7 +10,13 @@ from typing import Any, Callable, Optional
 
 from .analyzer import CommsFinding, analyze_comms_with_stats, suggest_vip_candidates
 from .calendar_reader import list_google_calendars, read_upcoming_events
-from .config import VALID_MODES, CommsConfig, resolve_account_env_value, resolve_env_value
+from .config import (
+    VALID_MODES,
+    CommsConfig,
+    resolve_account_env_value,
+    resolve_env_value,
+    run_in_profile_secret_scope,
+)
 from .imap_idle import IdleWatcherSnapshot
 from .llm_triage import run_stage2_llm_triage
 from .mail_reader import find_binary, read_recent_headers_for_warmup, read_unread_mail
@@ -94,6 +100,7 @@ class CommsController:
         idle_snapshots_provider: Optional[Callable[[], dict[str, IdleWatcherSnapshot]]] = None,
         llm_triage_caller: Optional[Callable[[str, str], Any]] = None,
         has_llm_provider: Optional[Callable[[], bool]] = None,
+        scope_runner: Optional[Callable[[Callable[[], Any]], Any]] = None,
     ) -> None:
         self._store = store
         self._get_config = get_config
@@ -112,6 +119,10 @@ class CommsController:
         self._idle_snapshots_provider = idle_snapshots_provider
         self._llm_triage_caller = llm_triage_caller
         self._has_llm_provider = has_llm_provider or (lambda: llm_triage_caller is not None)
+        self._scope_runner = scope_runner or run_in_profile_secret_scope
+
+    def _in_scope(self, fn: Callable[[], Any]) -> Any:
+        return self._scope_runner(fn)
 
     def run_idle_tick(self, _run: Any = None) -> Optional[str]:
         cfg = self._get_config()
@@ -123,6 +134,9 @@ class CommsController:
         return f"{len(res.new_findings)} new finding(s), emitted={res.emitted_count}"
 
     def run_scan(self, *, force: bool = False) -> CommsScanResult:
+        return self._in_scope(lambda: self._run_scan_scoped(force=force))
+
+    def _run_scan_scoped(self, *, force: bool = False) -> CommsScanResult:
         cfg = self._get_config()
         if cfg.is_off and not force:
             return CommsScanResult("off", 0, "off", 0, (), 0, 0, ())
@@ -700,7 +714,7 @@ class CommsController:
             self._set_config("calendar.calendar_ids", updated)
             return f"Removed calendar **`{cid}`** (active: `{', '.join(updated)}`)."
         if action == "discover":
-            cals, err = self._calendar_lister(cfg, now_dt=self._now_provider())
+            cals, err = self._in_scope(lambda: self._calendar_lister(cfg, now_dt=self._now_provider()))
             if err:
                 return f"Calendar discovery failed: {err}"
             if not cals:
@@ -809,7 +823,7 @@ class CommsController:
         limit = 100
         if args and args[0].isdigit():
             limit = max(10, min(int(args[0]), 200))
-        headers, backend, err = self._warmup_reader(cfg, limit=limit, now_dt=self._now_provider())
+        headers, backend, err = self._in_scope(lambda: self._warmup_reader(cfg, limit=limit, now_dt=self._now_provider()))
         if err and not headers:
             return f"Warmup failed ({backend}): {err}"
         candidates = suggest_vip_candidates(
@@ -910,6 +924,9 @@ class CommsController:
         return "\n".join(lines)
 
     def format_doctor(self) -> str:
+        return self._in_scope(self._format_doctor_scoped)
+
+    def _format_doctor_scoped(self) -> str:
         cfg = self._get_config()
         has_him = bool(find_binary("himalaya"))
         has_gog = bool(find_binary("gog"))
