@@ -38,7 +38,12 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-from .config import CommsConfig, MailConfig, resolve_account_env_value
+from .config import CommsConfig, MailConfig, create_verified_ssl_context, resolve_account_env_value
+
+
+def default_imap_ssl_factory(host: str, port: int, *, timeout: float = 20.0) -> imaplib.IMAP4_SSL:
+    """Connect over IMAPS with mandatory TLS certificate and hostname verification."""
+    return imaplib.IMAP4_SSL(host, port, ssl_context=create_verified_ssl_context(), timeout=timeout)
 
 logger = logging.getLogger("hermes_lookout_comms.imap_idle")
 
@@ -281,7 +286,7 @@ class ImapIdleWatcher:
         get_mail_config: Callable[[], MailConfig],
         on_new_mail: Callable[[], None],
         cred_resolver: Callable[[MailConfig], tuple[Optional[ImapCredentials], Optional[str]]] = resolve_imap_credentials,
-        imap_factory: Callable[[str, int], Any] = lambda h, p: imaplib.IMAP4_SSL(h, p, timeout=20),
+        imap_factory: Callable[[str, int], Any] = default_imap_ssl_factory,
         renew_seconds: float = 480.0,
         debounce_seconds: float = 2.0,
         poll_slice_seconds: float = 2.0,
@@ -686,7 +691,7 @@ class MultiImapIdleManager:
         get_mail_config: Callable[[], MailConfig],
         on_new_mail: Callable[[], None],
         cred_resolver: Callable[[MailConfig], tuple[Optional[ImapCredentials], Optional[str]]] = resolve_imap_credentials,
-        imap_factory: Callable[[str, int], Any] = lambda h, p: imaplib.IMAP4_SSL(h, p, timeout=20),
+        imap_factory: Callable[[str, int], Any] = default_imap_ssl_factory,
     ) -> None:
         self._get_mail_config = get_mail_config
         self._on_new_mail = on_new_mail

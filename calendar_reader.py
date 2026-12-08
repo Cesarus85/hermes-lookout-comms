@@ -22,7 +22,7 @@ from typing import Any, Callable, Mapping, Optional
 import urllib.parse
 import urllib.request
 
-from .config import CalendarConfig, resolve_env_value
+from .config import CalendarConfig, create_verified_ssl_context, resolve_env_value
 from .mail_reader import find_binary, loads_json_tolerant
 
 GOOGLE_OAUTH_PROVIDER_ID = "google-calendar"
@@ -242,6 +242,44 @@ def list_google_calendars(
     return out, None
 
 
+class _SameHostHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTP redirects ONLY to https:// on the exact initial host and port."""
+
+    def __init__(self, allowed_host: str, allowed_port: int) -> None:
+        super().__init__()
+        self._allowed_host = allowed_host.lower()
+        self._allowed_port = int(allowed_port)
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parts = urllib.parse.urlsplit(resolved)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port or (443 if scheme == "https" else 80)
+        if scheme != "https":
+            raise ValueError(f"refused non-HTTPS redirect to {scheme or 'unknown'}://")
+        if host != self._allowed_host or port != self._allowed_port:
+            raise ValueError(f"refused cross-host redirect to {host}:{port}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _fetch_ics_https_strict(url: str, *, timeout: float = 15.0) -> bytes:
+    """Fetch an HTTPS ICS feed with strict TLS verification and same-host HTTPS-only redirects."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if scheme != "https" or not host:
+        raise ValueError("ICS feed URL must use https:// with a valid host")
+    port = parts.port or 443
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=create_verified_ssl_context()),
+        _SameHostHttpsRedirectHandler(host, port),
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "hermes-lookout-comms/1.2"})
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read(2 * 1024 * 1024)
+
+
 def read_calendar_ics(
     cfg: CalendarConfig,
     *,
@@ -271,9 +309,7 @@ def read_calendar_ics(
             errors.append(f"{cfg.ics_url_env} must use https://")
         else:
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "hermes-lookout-comms/0.6"})
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+                raw = _fetch_ics_https_strict(url, timeout=15.0).decode("utf-8", errors="replace")
                 events.extend(parse_ics_text(raw, now_dt=now, lookahead_hours=cfg.lookahead_hours))
                 loaded_any = True
             except Exception as exc:

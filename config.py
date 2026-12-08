@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import ssl
 from typing import Any, Callable, Mapping, Optional, Tuple
 
 VALID_MODES = frozenset({"off", "shadow", "active"})
@@ -87,6 +88,14 @@ class CommsConfig:
 
 
 _ACCT_SUFFIX_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def create_verified_ssl_context() -> ssl.SSLContext:
+    """Build a strict TLS context with certificate and hostname verification enabled."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
 
 
 def resolve_profile_home() -> Optional[Path]:

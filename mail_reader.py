@@ -21,7 +21,7 @@ import shutil
 import subprocess
 from typing import Any, Mapping, Optional
 
-from .config import MailConfig, resolve_account_env_value
+from .config import MailConfig, create_verified_ssl_context, resolve_account_env_value
 
 _EXTRA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 
@@ -309,7 +309,7 @@ def read_mail_imap(
     cutoff = now - timedelta(hours=max(1, cfg.lookback_hours))
     conn: Optional[imaplib.IMAP4_SSL] = None
     try:
-        conn = imaplib.IMAP4_SSL(host, port, timeout=15)
+        conn = imaplib.IMAP4_SSL(host, port, ssl_context=create_verified_ssl_context(), timeout=15)
         conn.login(user, password)
         status, _ = conn.select(cfg.folder, readonly=True)
         if status != "OK":
@@ -498,7 +498,7 @@ def _read_single_account_warmup_headers(
                 continue
             conn: Optional[imaplib.IMAP4_SSL] = None
             try:
-                conn = imaplib.IMAP4_SSL(host, port, timeout=15)
+                conn = imaplib.IMAP4_SSL(host, port, ssl_context=create_verified_ssl_context(), timeout=15)
                 conn.login(user, password)
                 st, _ = conn.select(cfg.folder, readonly=True)
                 if st != "OK":
