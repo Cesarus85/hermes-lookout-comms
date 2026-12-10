@@ -113,12 +113,33 @@ def run_in_profile_secret_scope(
     *,
     profile_home: Optional[Path] = None,
 ) -> Any:
-    """Run *fn* inside this profile's Hermes secret scope when executing in a background
-    thread or unscoped callback under ``gateway.multiplex_profiles: true``.
+    """Run *fn* inside this profile's Hermes home and secret scope when executing in a
+    background thread or unscoped callback under ``gateway.multiplex_profiles: true``.
 
     Uses strictly Hermes's official public ``agent.secret_scope`` and ``hermes_constants``
     APIs — never reads ``.env`` files directly and never mutates ``os.environ``.
     """
+    home = profile_home if profile_home is not None else resolve_profile_home()
+    cur_home = resolve_profile_home()
+    home_mismatch = bool(
+        home is not None
+        and cur_home is not None
+        and str(home.expanduser()) != str(cur_home.expanduser())
+    )
+
+    home_tok = None
+    reset_home_fn: Optional[Callable[[Any], None]] = None
+    if home is not None and (home_mismatch or profile_home is not None):
+        try:
+            from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+            if home_mismatch:
+                home_tok = set_hermes_home_override(home)
+                reset_home_fn = reset_hermes_home_override
+        except Exception:
+            home_tok = None
+
+    sec_tok = None
+    reset_sec_fn: Optional[Callable[[Any], None]] = None
     try:
         from agent.secret_scope import (
             build_profile_secret_scope,
@@ -127,37 +148,26 @@ def run_in_profile_secret_scope(
             reset_secret_scope,
             set_secret_scope,
         )
+        if is_multiplex_active() and home is not None and (current_secret_scope() is None or home_mismatch):
+            if home_tok is None:
+                try:
+                    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+                    home_tok = set_hermes_home_override(home)
+                    reset_home_fn = reset_hermes_home_override
+                except Exception:
+                    home_tok = None
+            secrets = build_profile_secret_scope(home)
+            sec_tok = set_secret_scope(secrets, profile_home=str(home))
+            reset_sec_fn = reset_secret_scope
     except Exception:
-        return fn()
+        sec_tok = None
 
     try:
-        if not is_multiplex_active() or current_secret_scope() is not None:
-            return fn()
-    except Exception:
-        return fn()
-
-    home = profile_home if profile_home is not None else resolve_profile_home()
-    if home is None:
-        return fn()
-
-    home_tok = None
-    reset_home_fn: Optional[Callable[[Any], None]] = None
-    try:
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-        home_tok = set_hermes_home_override(home)
-        reset_home_fn = reset_hermes_home_override
-    except Exception:
-        home_tok = None
-
-    sec_tok = None
-    try:
-        secrets = build_profile_secret_scope(home)
-        sec_tok = set_secret_scope(secrets, profile_home=str(home))
         return fn()
     finally:
-        if sec_tok is not None:
+        if sec_tok is not None and reset_sec_fn is not None:
             try:
-                reset_secret_scope(sec_tok)
+                reset_sec_fn(sec_tok)
             except Exception:
                 pass
         if home_tok is not None and reset_home_fn is not None:
@@ -207,14 +217,75 @@ def resolve_account_env_value(
     key: str,
     account: str = "",
     legacy_key: str = "",
+    *,
+    allow_base_fallback: bool = True,
 ) -> str:
-    """Resolve an optional account-suffixed secret (e.g. ``LOOKOUT_IMAP_USER_WORK``) with base fallback."""
+    """Resolve an optional account-suffixed secret (e.g. ``LOOKOUT_IMAP_USER_WORK``).
+
+    When *allow_base_fallback* is ``False`` and a non-empty *account* is given, base
+    unsuffixed keys are NOT returned so named accounts never silently inherit or leak
+    another account's credentials.
+    """
     acct = _ACCT_SUFFIX_RE.sub("_", str(account or "").strip()).strip("_").upper()
     if acct:
         scoped = resolve_env_value(environ, f"{key}_{acct}", f"{legacy_key}_{acct}" if legacy_key else "")
         if scoped:
             return scoped
+        if not allow_base_fallback:
+            return ""
     return resolve_env_value(environ, key, legacy_key)
+
+
+def resolve_imap_account_secrets(
+    cfg: MailConfig,
+    account: str = "",
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    multi_account: bool = False,
+) -> tuple[str, str, str, int]:
+    """Resolve ``(host, user, password, port)`` for one IMAP account without cross-account fallback.
+
+    Rules:
+    - If *account* is empty (single default account): reads base secrets.
+    - If *multi_account* is True (e.g. ``accounts: [personal, work]``): each named account
+      (other than literal ``default`` without scoped overrides) must use its own
+      ``_<ACCOUNT>`` secrets so one account never silently logs into or leaks credentials
+      from the base account.
+    - Even for a single named account, if ANY ``_<ACCOUNT>`` IMAP secret is defined, base
+      fallback is disabled for all remaining fields of that account so a missing
+      ``LOOKOUT_IMAP_PASSWORD_WORK`` never sends the base password to ``imap.work.example``.
+    """
+    acct = str(account or "").strip()
+    has_any_scoped = bool(acct) and any(
+        resolve_account_env_value(environ, k, acct, leg, allow_base_fallback=False)
+        for k, leg in (
+            (cfg.imap_host_env, ""),
+            (cfg.imap_user_env, ""),
+            (cfg.imap_pass_env, ""),
+            ("LOOKOUT_IMAP_PORT", "PROACTIVE_IMAP_PORT"),
+        )
+    )
+    if not acct:
+        allow_base = True
+    elif has_any_scoped:
+        allow_base = False
+    elif multi_account and acct.lower() != "default":
+        allow_base = False
+    else:
+        allow_base = True
+
+    host = resolve_account_env_value(environ, cfg.imap_host_env, acct, allow_base_fallback=allow_base)
+    user = resolve_account_env_value(environ, cfg.imap_user_env, acct, allow_base_fallback=allow_base)
+    password = resolve_account_env_value(environ, cfg.imap_pass_env, acct, allow_base_fallback=allow_base)
+    raw_port = resolve_account_env_value(
+        environ,
+        "LOOKOUT_IMAP_PORT",
+        acct,
+        "PROACTIVE_IMAP_PORT",
+        allow_base_fallback=allow_base,
+    ) or "993"
+    port = int(raw_port) if raw_port.isdigit() else 993
+    return host, user, password, port
 
 
 def _as_bool(val: Any, default: bool) -> bool:
@@ -254,11 +325,15 @@ def _as_map(val: Any) -> Mapping[str, Any]:
 
 
 def _unique_strings(raw: Any, *, lower: bool = False) -> Tuple[str, ...]:
-    if not isinstance(raw, (list, tuple)):
+    if isinstance(raw, str):
+        items: Any = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = raw
+    else:
         return ()
     out: list[str] = []
     seen: set[str] = set()
-    for item in raw:
+    for item in items:
         s = str(item or "").strip()
         if lower:
             s = s.lower()
@@ -300,9 +375,8 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
     c = _as_map(data.get("calendar"))
     raw_cb = str(c.get("backend", "auto") or "auto").strip().lower()
     cal_backend = raw_cb if raw_cb in VALID_CAL_BACKENDS else "auto"
-    ics_paths = tuple(str(p).strip() for p in (c.get("ics_paths") or ()) if str(p).strip())
-    raw_cal_ids = c.get("calendar_ids")
-    cal_ids = tuple(str(cid).strip() for cid in (raw_cal_ids or ("primary",)) if str(cid).strip()) or ("primary",)
+    ics_paths = _unique_strings(c.get("ics_paths"), lower=False)
+    cal_ids = _unique_strings(c.get("calendar_ids"), lower=False) or ("primary",)
     cal_cfg = CalendarConfig(
         enabled=_as_bool(c.get("enabled"), True),
         backend=cal_backend,

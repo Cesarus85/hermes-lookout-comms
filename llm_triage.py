@@ -80,6 +80,8 @@ class Stage2TriageResult:
     cache_hits: int
     skipped_cap: int
     errors: tuple[str, ...]
+    succeeded_calls: int = 0
+    provider_errors: int = 0
 
 
 def sanitize_header_field(value: str, *, max_len: int = 200) -> str:
@@ -99,14 +101,18 @@ def build_triage_prompt_input(sender: str, subject: str) -> str:
 
 def triage_cache_key(mail: MailEnvelope) -> str:
     """Stable SHA-256 cache key per unread email envelope."""
-    core = "|".join([
+    folder = str(getattr(mail, "folder", "INBOX") or "INBOX").strip()
+    parts = [
         "triage:v1",
         str(mail.source_backend or "").strip().lower(),
         str(mail.account_label or "").strip().lower(),
         str(mail.msg_id or "").strip(),
         str(mail.sender or "").strip().lower(),
         str(mail.subject or "").strip().lower(),
-    ])
+    ]
+    if folder and folder.upper() != "INBOX":
+        parts.append(f"folder:{folder.lower()}")
+    core = "|".join(parts)
     return hashlib.sha256(core.encode("utf-8")).hexdigest()
 
 
@@ -135,16 +141,25 @@ def _extract_json_dict(raw_text: str) -> Optional[dict[str, Any]]:
                 return obj
         except (ValueError, TypeError):
             pass
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
+    decoder = json.JSONDecoder()
+    first_dict: Optional[dict[str, Any]] = None
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
         try:
-            obj = json.loads(text[start : end + 1])
+            obj, end_idx = decoder.raw_decode(text, idx)
             if isinstance(obj, dict):
-                return obj
+                if "actionable" in obj:
+                    return obj
+                if first_dict is None:
+                    first_dict = obj
+            pos = max(idx + 1, end_idx)
+            continue
         except (ValueError, TypeError):
-            pass
-    return None
+            pos = idx + 1
+    return first_dict
 
 
 def parse_triage_response(result: Any) -> Optional[TriageDecision]:
@@ -197,6 +212,49 @@ def parse_triage_response(result: Any) -> Optional[TriageDecision]:
     )
 
 
+def _prioritize_uncached_mails(
+    items: list[tuple[str, MailEnvelope]],
+    *,
+    multi_account: bool = False,
+) -> list[tuple[str, MailEnvelope]]:
+    """Order uncached triage candidates newest-first (and round-robin across accounts)."""
+    def _sort_key(pair: tuple[str, MailEnvelope]) -> tuple[int, float]:
+        dt = pair[1].received_at
+        if dt is None:
+            return (1, 0.0)
+        try:
+            return (0, -dt.timestamp())
+        except Exception:
+            return (1, 0.0)
+
+    if not multi_account:
+        return sorted(items, key=_sort_key)
+
+    buckets: dict[str, list[tuple[str, MailEnvelope]]] = {}
+    acct_order: list[str] = []
+    for pair in items:
+        acct = (pair[1].account_label or "").strip().lower() or "default"
+        if acct not in buckets:
+            buckets[acct] = []
+            acct_order.append(acct)
+        buckets[acct].append(pair)
+    for acct in acct_order:
+        buckets[acct].sort(key=_sort_key)
+
+    ordered: list[tuple[str, MailEnvelope]] = []
+    idx = 0
+    while True:
+        added = False
+        for acct in acct_order:
+            if idx < len(buckets[acct]):
+                ordered.append(buckets[acct][idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return ordered
+
+
 def run_stage2_llm_triage(
     mails: Sequence[MailEnvelope],
     *,
@@ -219,9 +277,14 @@ def run_stage2_llm_triage(
     findings: list[CommsFinding] = []
     errors: list[str] = []
     llm_calls = 0
+    succeeded_calls = 0
+    provider_errors = 0
+    consecutive_provider_errors = 0
     cache_hits = 0
     skipped_cap = 0
+    uncached: list[tuple[str, MailEnvelope]] = []
 
+    # 1. Resolve all cache hits first (0 tokens, never starved by uncached cap)
     for mail in mails:
         key = triage_cache_key(mail)
         cached = store.get_triage_cache(key)
@@ -237,11 +300,18 @@ def run_stage2_llm_triage(
                         multi_account=multi_account,
                     )
                 )
-            continue
+        else:
+            uncached.append((key, mail))
 
+    # 2. Prioritize uncached candidates newest-first (round-robin across accounts) + fail-fast circuit breaker
+    prioritized = _prioritize_uncached_mails(uncached, multi_account=multi_account)
+    for idx, (key, mail) in enumerate(prioritized):
         if llm_calls >= cap:
-            skipped_cap += 1
-            continue
+            skipped_cap += len(prioritized) - idx
+            break
+        if consecutive_provider_errors >= 2:
+            skipped_cap += len(prioritized) - idx
+            break
 
         safe_sender = sanitize_header_field(mail.sender, max_len=160)
         safe_subject = sanitize_header_field(mail.subject, max_len=200)
@@ -249,11 +319,14 @@ def run_stage2_llm_triage(
         try:
             raw_response = llm_caller(safe_sender, safe_subject)
         except Exception as exc:
+            provider_errors += 1
+            consecutive_provider_errors += 1
             err_msg = f"AI triage skipped ({type(exc).__name__}: {str(exc)[:80]})"
             if err_msg not in errors:
                 errors.append(err_msg)
             continue
 
+        consecutive_provider_errors = 0
         decision = parse_triage_response(raw_response)
         if decision is None:
             err_msg = "AI triage skipped (unparseable model response)"
@@ -261,6 +334,7 @@ def run_stage2_llm_triage(
                 errors.append(err_msg)
             continue
 
+        succeeded_calls += 1
         store.put_triage_cache(
             key,
             actionable=decision.actionable,
@@ -287,4 +361,6 @@ def run_stage2_llm_triage(
         cache_hits=cache_hits,
         skipped_cap=skipped_cap,
         errors=tuple(errors[:3]),
+        succeeded_calls=succeeded_calls,
+        provider_errors=provider_errors,
     )

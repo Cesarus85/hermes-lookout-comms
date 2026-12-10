@@ -14,18 +14,46 @@ Invariants:
 
 from __future__ import annotations
 
+import calendar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Callable, Mapping, Optional
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from .config import CalendarConfig, create_verified_ssl_context, resolve_env_value
 from .mail_reader import find_binary, loads_json_tolerant
 
 GOOGLE_OAUTH_PROVIDER_ID = "google-calendar"
+MAX_ICS_BYTES = 10 * 1024 * 1024
+_MAX_GOOGLE_PAGES = 10
+
+_WINDOWS_TZ_ALIASES: dict[str, str] = {
+    "w. europe standard time": "Europe/Berlin",
+    "central europe standard time": "Europe/Berlin",
+    "central european standard time": "Europe/Berlin",
+    "romance standard time": "Europe/Paris",
+    "gmt standard time": "Europe/London",
+    "greenwich standard time": "UTC",
+    "utc": "UTC",
+    "gmt": "UTC",
+    "eastern standard time": "America/New_York",
+    "central standard time": "America/Chicago",
+    "mountain standard time": "America/Denver",
+    "pacific standard time": "America/Los_Angeles",
+}
+_ICS_UNESCAPE_RE = re.compile(r"\\([nN,;\\])")
+_ICS_DURATION_RE = re.compile(
+    r"^(?P<sign>[+-])?P(?:(?P<weeks>\d+)W)?(?:(?P<days>\d+)D)?"
+    r"(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$",
+    re.IGNORECASE,
+)
+_WEEKDAY_MAP = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+_BYDAY_TOKEN_RE = re.compile(r"^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -150,6 +178,9 @@ def read_upcoming_events(
             continue
         if err is None:
             return events, backend, None
+        if events:
+            # Partial success (e.g. 1 of 2 calendars failed): keep loaded events AND surface error!
+            return events, backend, f"{backend}: {err}"
         errors.append(f"{backend}: {err}")
 
     return [], order[0], (" | ".join(errors) if errors else None)
@@ -167,13 +198,13 @@ def read_calendar_google_oauth(
     time_max = (now + timedelta(hours=max(1, cfg.lookahead_hours))).astimezone(timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
-    query = urllib.parse.urlencode({
+    base_params = {
         "timeMin": time_min,
         "timeMax": time_max,
         "singleEvents": "true",
         "orderBy": "startTime",
-        "maxResults": "50",
-    })
+        "maxResults": "250",
+    }
 
     events: list[CalendarEvent] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -182,29 +213,41 @@ def read_calendar_google_oauth(
 
     for cal_id in (cfg.calendar_ids or ("primary",)):
         encoded_id = urllib.parse.quote(cal_id, safe="")
-        url = f"https://www.googleapis.com/calendar/v3/calendars/{encoded_id}/events?{query}"
-        raw, err, not_signed_in = _google_calendar_get(url, request_fn=request_fn)
-        if not_signed_in:
-            return [], err or "Google Calendar OAuth not signed in"
-        if err or raw is None:
-            errors.append(f"Calendar '{cal_id}': {err}")
-            continue
-        loaded_any = True
-        for ev in parse_gog_events(
-            raw,
-            now_dt=now,
-            lookahead_hours=cfg.lookahead_hours,
-            source_backend="google_oauth",
-        ):
-            dedup_key = (ev.event_id or ev.title, ev.start.isoformat())
-            if dedup_key not in seen_keys:
-                seen_keys.add(dedup_key)
-                events.append(ev)
+        page_token: Optional[str] = None
+        for _page in range(_MAX_GOOGLE_PAGES):
+            params = dict(base_params)
+            if page_token:
+                params["pageToken"] = page_token
+            query = urllib.parse.urlencode(params)
+            url = f"https://www.googleapis.com/calendar/v3/calendars/{encoded_id}/events?{query}"
+            raw, err, not_signed_in = _google_calendar_get(url, request_fn=request_fn)
+            if not_signed_in:
+                return [], err or "Google Calendar OAuth not signed in"
+            if err or raw is None:
+                errors.append(f"Calendar '{cal_id}': {err}")
+                break
+            loaded_any = True
+            for ev in parse_gog_events(
+                raw,
+                now_dt=now,
+                lookahead_hours=cfg.lookahead_hours,
+                source_backend="google_oauth",
+            ):
+                dedup_key = (ev.event_id or ev.title, ev.start.isoformat())
+                if dedup_key not in seen_keys:
+                    seen_keys.add(dedup_key)
+                    events.append(ev)
+            parsed_page = loads_json_tolerant(raw, default={})
+            next_tok = parsed_page.get("nextPageToken") if isinstance(parsed_page, dict) else None
+            if isinstance(next_tok, str) and next_tok.strip() and next_tok.strip() != page_token:
+                page_token = next_tok.strip()
+            else:
+                break
 
     if not loaded_any and errors:
         return [], "; ".join(errors)
     events.sort(key=lambda ev: ev.start)
-    return events, None
+    return events, ("; ".join(errors) if errors else None)
 
 
 def list_google_calendars(
@@ -215,29 +258,42 @@ def list_google_calendars(
 ) -> tuple[list[dict[str, str]], Optional[str]]:
     """List readable Google Calendars strictly via HTTP GET using Hermes-managed OAuth."""
     _ = cfg, now_dt
-    url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=50"
-    raw, err, _not_signed_in = _google_calendar_get(url, request_fn=request_fn)
-    if err or raw is None:
-        return [], err or "Google CalendarList GET failed"
-
-    data = loads_json_tolerant(raw, default={})
-    items = data.get("items") if isinstance(data, dict) else []
-    if not isinstance(items, list):
-        return [], None
-
     out: list[dict[str, str]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        cid = str(item.get("id") or "").strip()
-        if not cid:
-            continue
-        out.append({
-            "id": cid,
-            "summary": str(item.get("summaryOverride") or item.get("summary") or cid).strip(),
-            "access_role": str(item.get("accessRole") or "").strip(),
-            "primary": "true" if item.get("primary") else "false",
-        })
+    seen_ids: set[str] = set()
+    page_token: Optional[str] = None
+    for _page in range(_MAX_GOOGLE_PAGES):
+        params = {"minAccessRole": "reader", "maxResults": "250"}
+        if page_token:
+            params["pageToken"] = page_token
+        url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?" + urllib.parse.urlencode(params)
+        raw, err, _not_signed_in = _google_calendar_get(url, request_fn=request_fn)
+        if err or raw is None:
+            if out:
+                break
+            return [], err or "Google CalendarList GET failed"
+
+        data = loads_json_tolerant(raw, default={})
+        items = data.get("items") if isinstance(data, dict) else []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("id") or "").strip()
+                if not cid or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                out.append({
+                    "id": cid,
+                    "summary": str(item.get("summaryOverride") or item.get("summary") or cid).strip(),
+                    "access_role": str(item.get("accessRole") or "").strip(),
+                    "primary": "true" if item.get("primary") else "false",
+                })
+        next_tok = data.get("nextPageToken") if isinstance(data, dict) else None
+        if isinstance(next_tok, str) and next_tok.strip() and next_tok.strip() != page_token:
+            page_token = next_tok.strip()
+        else:
+            break
+
     out.sort(key=lambda c: (0 if c["primary"] == "true" else 1, c["summary"].lower()))
     return out, None
 
@@ -277,7 +333,10 @@ def _fetch_ics_https_strict(url: str, *, timeout: float = 15.0) -> bytes:
     )
     req = urllib.request.Request(url, headers={"User-Agent": "hermes-lookout-comms/1.2"})
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read(2 * 1024 * 1024)
+        data = resp.read(MAX_ICS_BYTES + 1)
+    if len(data) > MAX_ICS_BYTES:
+        raise ValueError(f"ICS feed exceeds {MAX_ICS_BYTES // (1024 * 1024)} MB safety limit")
+    return data
 
 
 def read_calendar_ics(
@@ -320,7 +379,7 @@ def read_calendar_ics(
     if not loaded_any and errors:
         return [], "; ".join(errors)
     events.sort(key=lambda ev: ev.start)
-    return events, None
+    return events, ("; ".join(errors) if errors else None)
 
 
 def parse_ics_text(
@@ -329,40 +388,86 @@ def parse_ics_text(
     now_dt: Optional[datetime] = None,
     lookahead_hours: int = 48,
 ) -> list[CalendarEvent]:
-    """Pure-stdlib RFC 5545 ``VEVENT`` parser filtering to ``[now, now + lookahead_hours]``."""
+    """Pure-stdlib RFC 5545 ``VEVENT`` parser filtering to ``[now, now + lookahead_hours]``.
+
+    Supports nested ``VALARM`` isolation, ``TZID=`` timezones via stdlib ``zoneinfo``,
+    ``DURATION``, ``EXDATE``, ``RECURRENCE-ID`` overrides, and ``RRULE`` expansion
+    (``DAILY`` / ``WEEKLY`` / ``MONTHLY`` / ``YEARLY`` with ``INTERVAL``, ``BYDAY``,
+    ``UNTIL``, and ``COUNT``).
+    """
     now = now_dt or datetime.now().astimezone()
     tz = now.tzinfo or timezone.utc
     horizon = now + timedelta(hours=max(1, lookahead_hours))
 
-    # RFC 5545 line unfolding (CRLF/LF followed by space or tab)
+    # RFC 5545 line unfolding (CRLF / CR / LF followed by space or tab)
     unfolded: list[str] = []
-    for raw_line in text.replace("\r\n", "\n").splitlines():
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if raw_line.startswith((" ", "\t")) and unfolded:
             unfolded[-1] += raw_line[1:]
         else:
             unfolded.append(raw_line)
 
-    events: list[CalendarEvent] = []
+    raw_vevents: list[dict[str, Any]] = []
     in_event = False
-    fields: dict[str, str] = {}
+    alarm_depth = 0
+    fields: dict[str, tuple[dict[str, str], str]] = {}
+    exdates: list[tuple[dict[str, str], str]] = []
 
     for line in unfolded:
         upper = line.strip().upper()
         if upper == "BEGIN:VEVENT":
             in_event = True
+            alarm_depth = 0
             fields = {}
+            exdates = []
+            continue
+        if in_event and upper == "BEGIN:VALARM":
+            alarm_depth += 1
+            continue
+        if in_event and upper == "END:VALARM":
+            alarm_depth = max(0, alarm_depth - 1)
             continue
         if upper == "END:VEVENT" and in_event:
             in_event = False
-            ev = _build_ics_event(fields, default_tz=tz)
-            if ev is not None and ev.end >= now and ev.start <= horizon:
-                events.append(ev)
+            alarm_depth = 0
+            raw_vevents.append({"fields": fields, "exdates": exdates})
             fields = {}
+            exdates = []
             continue
-        if in_event and ":" in line:
+        if in_event and alarm_depth == 0 and ":" in line:
             left, val = line.split(":", 1)
-            prop = left.split(";", 1)[0].strip().upper()
-            fields[prop] = _unescape_ics(val.strip())
+            prop, params = _parse_ics_prop_and_params(left)
+            if prop == "EXDATE":
+                exdates.append((params, val.strip()))
+            else:
+                fields[prop] = (params, val.strip())
+
+    # Track RECURRENCE-ID overrides so modified recurring instances suppress generated base occurrences
+    overrides_by_uid: dict[str, set[int]] = {}
+    override_dates_by_uid: dict[str, set[tuple[int, int, int]]] = {}
+    for item in raw_vevents:
+        f = item["fields"]
+        uid = _unescape_ics(f["UID"][1]) if "UID" in f else ""
+        if uid and "RECURRENCE-ID" in f:
+            r_params, r_val = f["RECURRENCE-ID"]
+            rec_dt, rec_all_day = _parse_ics_dt(r_val, default_tz=tz, params=r_params)
+            if rec_dt is not None:
+                overrides_by_uid.setdefault(uid, set()).add(int(rec_dt.timestamp()))
+                if rec_all_day:
+                    override_dates_by_uid.setdefault(uid, set()).add((rec_dt.year, rec_dt.month, rec_dt.day))
+
+    events: list[CalendarEvent] = []
+    for item in raw_vevents:
+        expanded = _expand_ics_vevent(
+            item["fields"],
+            exdates=item["exdates"],
+            default_tz=tz,
+            now=now,
+            horizon=horizon,
+            overrides_by_uid=overrides_by_uid,
+            override_dates_by_uid=override_dates_by_uid,
+        )
+        events.extend(expanded)
 
     events.sort(key=lambda ev: ev.start)
     return events
@@ -464,49 +569,379 @@ def _extract_self_response_status(row: Mapping[str, Any]) -> str:
     return ""
 
 
-def _build_ics_event(fields: dict[str, str], *, default_tz: Any) -> Optional[CalendarEvent]:
-    if fields.get("STATUS", "").upper() == "CANCELLED":
-        return None
-    start_dt, all_day = _parse_ics_dt(fields.get("DTSTART", ""), default_tz=default_tz)
-    if start_dt is None:
-        return None
-    end_dt, _ = _parse_ics_dt(fields.get("DTEND", ""), default_tz=default_tz)
-    if end_dt is None:
-        end_dt = start_dt + (timedelta(days=1) if all_day else timedelta(hours=1))
-    return CalendarEvent(
-        event_id=fields.get("UID", ""),
-        title=fields.get("SUMMARY", "(Untitled)") or "(Untitled)",
-        start=start_dt,
-        end=end_dt,
-        all_day=all_day,
-        location=fields.get("LOCATION", ""),
-        source_backend="ics",
-    )
+def _parse_ics_prop_and_params(left: str) -> tuple[str, dict[str, str]]:
+    parts = left.split(";")
+    prop = parts[0].strip().upper()
+    params: dict[str, str] = {}
+    for seg in parts[1:]:
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            params[k.strip().upper()] = v.strip().strip('"')
+    return prop, params
 
 
-def _parse_ics_dt(raw: str, *, default_tz: Any) -> tuple[Optional[datetime], bool]:
+def _resolve_ics_tz(tzid: str, default_tz: Any) -> Any:
+    name = (tzid or "").strip().strip('"')
+    if not name:
+        return default_tz
+    mapped = _WINDOWS_TZ_ALIASES.get(name.lower(), name)
+    if mapped == "UTC":
+        return timezone.utc
+    try:
+        return ZoneInfo(mapped)
+    except Exception:
+        return default_tz
+
+
+def _parse_ics_duration(raw: str) -> Optional[timedelta]:
     text = (raw or "").strip()
     if not text:
-        return None, False
+        return None
+    m = _ICS_DURATION_RE.match(text)
+    if not m:
+        return None
+    weeks = int(m.group("weeks") or 0)
+    days = int(m.group("days") or 0)
+    hours = int(m.group("hours") or 0)
+    minutes = int(m.group("minutes") or 0)
+    seconds = int(m.group("seconds") or 0)
+    delta = timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
+    if m.group("sign") == "-":
+        return -delta
+    return delta
+
+
+def _parse_ics_dt_native(
+    raw: str,
+    *,
+    default_tz: Any,
+    params: Optional[Mapping[str, str]] = None,
+) -> tuple[Optional[datetime], bool, Any]:
+    """Parse an ICS date/datetime keeping its native ``TZID`` tzinfo (for DST-safe RRULE)."""
+    text = (raw or "").strip()
+    if not text:
+        return None, False, default_tz
+    tzid = (params or {}).get("TZID", "")
+    native_tz = _resolve_ics_tz(tzid, default_tz)
     if len(text) == 8 and text.isdigit():
         try:
-            dt = datetime(int(text[0:4]), int(text[4:6]), int(text[6:8]), 0, 0, tzinfo=default_tz)
-            return dt, True
+            dt = datetime(int(text[0:4]), int(text[4:6]), int(text[6:8]), 0, 0, tzinfo=native_tz)
+            return dt, True, native_tz
         except ValueError:
-            return None, False
+            return None, False, default_tz
     is_utc = text.endswith("Z")
     core = text[:-1] if is_utc else text
     if len(core) == 15 and core[8] == "T":
         try:
+            use_tz = timezone.utc if is_utc else native_tz
             dt = datetime(
                 int(core[0:4]), int(core[4:6]), int(core[6:8]),
                 int(core[9:11]), int(core[11:13]), int(core[13:15]),
-                tzinfo=timezone.utc if is_utc else default_tz,
+                tzinfo=use_tz,
             )
-            return dt.astimezone(default_tz), False
+            return dt, False, use_tz
         except ValueError:
-            return None, False
-    return None, False
+            return None, False, default_tz
+    return None, False, default_tz
+
+
+def _parse_ics_dt(
+    raw: str,
+    *,
+    default_tz: Any,
+    params: Optional[Mapping[str, str]] = None,
+) -> tuple[Optional[datetime], bool]:
+    dt, all_day, _native_tz = _parse_ics_dt_native(raw, default_tz=default_tz, params=params)
+    if dt is None:
+        return None, False
+    if all_day:
+        return dt.astimezone(default_tz) if dt.tzinfo != default_tz else dt, True
+    return dt.astimezone(default_tz), False
+
+
+def _advance_months(year: int, month: int, delta_months: int) -> tuple[int, int]:
+    total = (year * 12 + (month - 1)) + delta_months
+    return total // 12, (total % 12) + 1
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, nth: int) -> Optional[int]:
+    days_in_month = calendar.monthrange(year, month)[1]
+    matches = [d for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() == weekday]
+    if not matches:
+        return None
+    if nth > 0:
+        return matches[nth - 1] if nth <= len(matches) else None
+    if nth < 0:
+        idx = len(matches) + nth
+        return matches[idx] if 0 <= idx < len(matches) else None
+    return None
+
+
+def _generate_rrule_starts(
+    start_native: datetime,
+    rrule_raw: str,
+    *,
+    horizon: datetime,
+    default_tz: Any,
+    all_day: bool,
+) -> list[datetime]:
+    """Expand common RFC 5545 ``RRULE`` occurrences up to *horizon* (DST-safe wall clock)."""
+    parts: dict[str, str] = {}
+    for seg in (rrule_raw or "").split(";"):
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            parts[k.strip().upper()] = v.strip()
+
+    freq = parts.get("FREQ", "").upper()
+    if freq not in {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}:
+        return [start_native]
+
+    try:
+        interval = max(1, int(parts.get("INTERVAL", "1")))
+    except ValueError:
+        interval = 1
+
+    max_count: Optional[int] = None
+    if "COUNT" in parts:
+        try:
+            max_count = max(1, int(parts["COUNT"]))
+        except ValueError:
+            max_count = None
+
+    until_dt: Optional[datetime] = None
+    if "UNTIL" in parts:
+        parsed_until, until_all_day = _parse_ics_dt(parts["UNTIL"], default_tz=default_tz)
+        if parsed_until is not None:
+            if until_all_day:
+                parsed_until = parsed_until + timedelta(days=1) - timedelta(seconds=1)
+            until_dt = parsed_until
+
+    byday_specs: list[tuple[Optional[int], int]] = []
+    if parts.get("BYDAY"):
+        for tok in parts["BYDAY"].split(","):
+            m = _BYDAY_TOKEN_RE.match(tok.strip())
+            if m:
+                nth = int(m.group(1)) if m.group(1) else None
+                byday_specs.append((nth, _WEEKDAY_MAP[m.group(2).upper()]))
+
+    tz = start_native.tzinfo or default_tz
+    base_time = (start_native.hour, start_native.minute, start_native.second)
+    results: list[datetime] = []
+    seen_ts: set[int] = set()
+    emitted_count = 0
+    max_iters = 2500
+
+    def _make_dt(y: int, mo: int, d: int) -> datetime:
+        if all_day:
+            return datetime(y, mo, d, 0, 0, tzinfo=tz)
+        return datetime(y, mo, d, base_time[0], base_time[1], base_time[2], tzinfo=tz)
+
+    def _accept(cand: datetime) -> bool:
+        nonlocal emitted_count
+        if cand < start_native:
+            return True
+        if until_dt is not None and cand > until_dt:
+            return False
+        if cand > horizon:
+            return False
+        ts = int(cand.timestamp())
+        if ts not in seen_ts:
+            seen_ts.add(ts)
+            results.append(cand)
+            emitted_count += 1
+            if max_count is not None and emitted_count >= max_count:
+                return False
+        return True
+
+    if freq == "DAILY":
+        cur_date = start_native.date()
+        # Fast-forward when unbounded by COUNT and far in the past
+        if max_count is None:
+            min_date = (horizon - timedelta(days=366)).date()
+            if cur_date < min_date:
+                steps = ((min_date - cur_date).days // interval) * interval
+                cur_date = cur_date + timedelta(days=max(0, steps))
+        for _ in range(max_iters):
+            cand = _make_dt(cur_date.year, cur_date.month, cur_date.day)
+            if not _accept(cand):
+                break
+            cur_date = cur_date + timedelta(days=interval)
+
+    elif freq == "WEEKLY":
+        weekdays = sorted({wd for _nth, wd in byday_specs}) if byday_specs else [start_native.weekday()]
+        week_monday = start_native.date() - timedelta(days=start_native.weekday())
+        if max_count is None:
+            min_week = (horizon - timedelta(days=400)).date()
+            if week_monday < min_week:
+                weeks_skip = ((min_week - week_monday).days // (7 * interval)) * interval
+                week_monday = week_monday + timedelta(weeks=max(0, weeks_skip))
+        stop = False
+        for _ in range(max_iters):
+            for wd in weekdays:
+                d = week_monday + timedelta(days=wd)
+                cand = _make_dt(d.year, d.month, d.day)
+                if not _accept(cand):
+                    stop = True
+                    break
+            if stop:
+                break
+            week_monday = week_monday + timedelta(weeks=interval)
+
+    elif freq == "MONTHLY":
+        y, mo = start_native.year, start_native.month
+        stop = False
+        for _ in range(max_iters):
+            cands_days: list[int] = []
+            if byday_specs:
+                days_in_m = calendar.monthrange(y, mo)[1]
+                for nth, wd in byday_specs:
+                    if nth is not None:
+                        day = _nth_weekday_of_month(y, mo, wd, nth)
+                        if day is not None:
+                            cands_days.append(day)
+                    else:
+                        cands_days.extend(d for d in range(1, days_in_m + 1) if datetime(y, mo, d).weekday() == wd)
+                cands_days = sorted(set(cands_days))
+            else:
+                days_in_m = calendar.monthrange(y, mo)[1]
+                if start_native.day <= days_in_m:
+                    cands_days = [start_native.day]
+            for d in cands_days:
+                cand = _make_dt(y, mo, d)
+                if not _accept(cand):
+                    stop = True
+                    break
+            if stop or _make_dt(y, mo, 1) > horizon:
+                break
+            y, mo = _advance_months(y, mo, interval)
+
+    elif freq == "YEARLY":
+        y = start_native.year
+        mo = start_native.month
+        for _ in range(max_iters):
+            days_in_m = calendar.monthrange(y, mo)[1]
+            if start_native.day <= days_in_m:
+                cand = _make_dt(y, mo, start_native.day)
+                if not _accept(cand):
+                    break
+            if y > horizon.year + 1:
+                break
+            y += interval
+
+    return results
+
+
+def _expand_ics_vevent(
+    fields: Mapping[str, tuple[dict[str, str], str]],
+    *,
+    exdates: list[tuple[dict[str, str], str]],
+    default_tz: Any,
+    now: datetime,
+    horizon: datetime,
+    overrides_by_uid: Mapping[str, set[int]],
+    override_dates_by_uid: Mapping[str, set[tuple[int, int, int]]],
+) -> list[CalendarEvent]:
+    status_val = _unescape_ics(fields["STATUS"][1]).upper() if "STATUS" in fields else ""
+    if status_val == "CANCELLED":
+        return []
+    if "DTSTART" not in fields:
+        return []
+
+    start_params, start_raw = fields["DTSTART"]
+    start_native, all_day, _native_tz = _parse_ics_dt_native(start_raw, default_tz=default_tz, params=start_params)
+    if start_native is None:
+        return []
+
+    duration: Optional[timedelta] = None
+    if "DTEND" in fields:
+        end_params, end_raw = fields["DTEND"]
+        end_native, _end_all_day, _ = _parse_ics_dt_native(end_raw, default_tz=default_tz, params=end_params)
+        if end_native is not None:
+            duration = end_native - start_native
+    if duration is None and "DURATION" in fields:
+        duration = _parse_ics_duration(fields["DURATION"][1])
+    if duration is None or duration <= timedelta(0):
+        duration = timedelta(days=1) if all_day else timedelta(hours=1)
+
+    uid = _unescape_ics(fields["UID"][1]) if "UID" in fields else ""
+    summary = (_unescape_ics(fields["SUMMARY"][1]) if "SUMMARY" in fields else "") or "(Untitled)"
+    location = _unescape_ics(fields["LOCATION"][1]) if "LOCATION" in fields else ""
+    is_override = "RECURRENCE-ID" in fields
+    rrule_raw = fields["RRULE"][1] if ("RRULE" in fields and not is_override) else ""
+
+    if not rrule_raw:
+        s_local = start_native.astimezone(default_tz)
+        e_local = (start_native + duration).astimezone(default_tz)
+        if e_local < now or s_local > horizon:
+            return []
+        return [CalendarEvent(
+            event_id=uid,
+            title=summary,
+            start=s_local,
+            end=e_local,
+            all_day=all_day,
+            location=location,
+            source_backend="ics",
+        )]
+
+    excluded_ts: set[int] = set()
+    excluded_dates: set[tuple[int, int, int]] = set()
+    for ex_params, ex_val in exdates:
+        for tok in ex_val.split(","):
+            ex_dt, ex_all_day = _parse_ics_dt(tok.strip(), default_tz=default_tz, params=ex_params)
+            if ex_dt is not None:
+                excluded_ts.add(int(ex_dt.timestamp()))
+                if ex_all_day or all_day:
+                    excluded_dates.add((ex_dt.year, ex_dt.month, ex_dt.day))
+    if uid:
+        excluded_ts.update(overrides_by_uid.get(uid, ()))
+        if all_day:
+            excluded_dates.update(override_dates_by_uid.get(uid, ()))
+
+    starts = _generate_rrule_starts(
+        start_native,
+        rrule_raw,
+        horizon=horizon,
+        default_tz=default_tz,
+        all_day=all_day,
+    )
+    out: list[CalendarEvent] = []
+    for idx, occ_native in enumerate(starts):
+        s_local = occ_native.astimezone(default_tz)
+        e_local = (occ_native + duration).astimezone(default_tz)
+        if e_local < now or s_local > horizon:
+            continue
+        if int(s_local.timestamp()) in excluded_ts:
+            continue
+        if all_day and (s_local.year, s_local.month, s_local.day) in excluded_dates:
+            continue
+        ev_id = f"{uid}_{s_local.strftime('%Y%m%dT%H%M%S')}" if (uid and idx > 0) else uid
+        out.append(CalendarEvent(
+            event_id=ev_id,
+            title=summary,
+            start=s_local,
+            end=e_local,
+            all_day=all_day,
+            location=location,
+            source_backend="ics",
+        ))
+    return out
+
+
+def _build_ics_event(fields: dict[str, str], *, default_tz: Any) -> Optional[CalendarEvent]:
+    wrapped = {k: ({}, v) for k, v in fields.items()}
+    now_min = datetime(1970, 1, 1, tzinfo=timezone.utc).astimezone(default_tz)
+    horizon_max = datetime(9999, 1, 1, tzinfo=timezone.utc).astimezone(default_tz)
+    items = _expand_ics_vevent(
+        wrapped,
+        exdates=[],
+        default_tz=default_tz,
+        now=now_min,
+        horizon=horizon_max,
+        overrides_by_uid={},
+        override_dates_by_uid={},
+    )
+    return items[0] if items else None
 
 
 def _parse_google_dt(obj: Any, *, default_tz: Any) -> tuple[Optional[datetime], bool]:
@@ -539,4 +974,4 @@ def _parse_google_dt(obj: Any, *, default_tz: Any) -> tuple[Optional[datetime], 
 
 
 def _unescape_ics(val: str) -> str:
-    return val.replace("\\n", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+    return _ICS_UNESCAPE_RE.sub(lambda m: " " if m.group(1) in ("n", "N") else m.group(1), val)

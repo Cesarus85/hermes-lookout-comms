@@ -25,7 +25,7 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
 
 ---
 
-## 2-Stage Hybrid Detection Architecture (`v1.2.0`)
+## 2-Stage Hybrid Detection Architecture (`v1.2.1`)
 
 `hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters or obvious signals:
 

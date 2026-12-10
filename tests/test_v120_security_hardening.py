@@ -55,6 +55,9 @@ class _DummyImapConn:
     def search(self, _charset, _crit: str) -> tuple[str, list[bytes]]:
         return "OK", [b""]
 
+    def uid(self, _command: str, *_args) -> tuple[str, list[bytes]]:
+        return "OK", [b""]
+
     def logout(self) -> tuple[str, list[bytes]]:
         return "BYE", [b"bye"]
 

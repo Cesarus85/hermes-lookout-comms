@@ -93,6 +93,11 @@ def build_comms_rules_handler(controller: CommsController):
                     "ok": False,
                     "error": f"action='{action}' requires a non-empty 'value' (email address or @domain).",
                 })
+            if any(ch in value for ch in ("\r", "\n", "\x00")):
+                return json.dumps({
+                    "ok": False,
+                    "error": "Sender pattern must not contain newline or control characters.",
+                })
             kind, verb = action.split("_", 1)
             msg = controller.handle_slash(f"{kind} {verb} {value}")
             ok = "was not in" not in msg.lower() and not msg.lower().startswith("usage:")
@@ -117,7 +122,8 @@ def build_comms_rules_handler(controller: CommsController):
 
         if action == "warmup":
             msg = controller.handle_slash("warmup")
-            ok = not msg.lower().startswith("warmup failed")
+            low = msg.lower()
+            ok = not low.startswith(("warmup failed", "email scanning is currently"))
             return json.dumps({"ok": ok, "action": action, "message": msg})
 
         return json.dumps({"ok": False, "error": f"Unsupported action: {action!r}"})

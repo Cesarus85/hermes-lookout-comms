@@ -180,13 +180,16 @@ class CommsStore:
         now_ts: Optional[int] = None,
     ) -> Optional[int]:
         now = int(time.time() if now_ts is None else now_ts)
+        fp = str(fingerprint or "").strip()[:64]
+        if not fp:
+            return None
         with self._lock:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute(
                     "SELECT id FROM findings WHERE fingerprint = ?",
-                    (fingerprint,),
+                    (fp,),
                 ).fetchone()
                 if existing is not None:
                     conn.execute("ROLLBACK")
@@ -198,7 +201,7 @@ class CommsStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        fingerprint[:64],
+                        fp,
                         source[:32],
                         title[:180],
                         reason[:280],
@@ -215,6 +218,36 @@ class CommsStore:
                 conn.execute("ROLLBACK")
                 raise
 
+    def mark_emitted(self, finding_id: int) -> bool:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE findings SET emitted = 1 WHERE id = ? AND emitted = 0",
+                    (int(finding_id),),
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount) > 0
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def delete_finding(self, finding_id: int) -> bool:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "DELETE FROM findings WHERE id = ?",
+                    (int(finding_id),),
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount) > 0
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def list_unresolved_emitted_findings(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()
@@ -222,7 +255,7 @@ class CommsStore:
                 """
                 SELECT * FROM findings
                 WHERE emitted = 1 AND resolved_at IS NULL
-                ORDER BY id DESC
+                ORDER BY id ASC
                 LIMIT ?
                 """,
                 (max(1, min(limit, 500)),),
@@ -250,7 +283,7 @@ class CommsStore:
                 raise
 
     def mark_resolved_by_fingerprints(self, fingerprints: Sequence[str], *, now_ts: Optional[int] = None) -> int:
-        fps = sorted({str(fp or "").strip() for fp in fingerprints if str(fp or "").strip()})
+        fps = sorted({str(fp or "").strip()[:64] for fp in fingerprints if str(fp or "").strip()})
         if not fps:
             return 0
         now = int(time.time() if now_ts is None else now_ts)

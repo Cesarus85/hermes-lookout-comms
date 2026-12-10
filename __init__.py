@@ -11,6 +11,7 @@ Zero-residue & read-only contract:
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 from .commands import CommsController
@@ -30,7 +31,7 @@ from .llm_triage import (
     TRIAGE_TASK_KEY,
     build_triage_prompt_input,
 )
-from .store import CommsStore
+from .store import CommsStore, resolve_default_data_dir
 from .tools import (
     COMMS_RULES_SCHEMA,
     COMMS_RULES_TOOL_NAME,
@@ -38,7 +39,7 @@ from .tools import (
     build_comms_rules_handler,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 
 def _start_periodic_poller(
@@ -49,15 +50,24 @@ def _start_periodic_poller(
     """Lightweight daemon poller for sub-1h scan cadences (e.g. 0.5h / 30 min).
 
     Hermes's native ``register_idle_task`` floors intervals to ``MIN_INTERVAL_HOURS = 1.0``.
-    This poller sleeps via ``stop_event.wait(...)`` so unload terminates it immediately
-    without touching ``cron/jobs.json`` or leaking threads.
+    Sleeps in <= 300s slices and re-reads ``interval_hours`` on each wake so live
+    ``/comms interval`` changes take effect promptly without touching ``cron/jobs.json``.
     """
     def _loop() -> None:
+        last_tick = time.monotonic()
         while not stop_event.is_set():
-            cfg = get_config()
-            wait_sec = max(300.0, float(cfg.interval_hours) * 3600.0)
-            if stop_event.wait(wait_sec):
-                return
+            try:
+                cfg = get_config()
+                target_sec = max(300.0, float(cfg.interval_hours) * 3600.0)
+            except Exception:
+                target_sec = 1800.0
+            elapsed = time.monotonic() - last_tick
+            remaining = target_sec - elapsed
+            if remaining > 0:
+                if stop_event.wait(min(remaining, 300.0)):
+                    return
+                continue
+            last_tick = time.monotonic()
             try:
                 cur = get_config()
                 if not cur.is_off and float(cur.interval_hours) < 1.0:
@@ -70,19 +80,31 @@ def _start_periodic_poller(
     return t
 
 
+def _coerce_emit_count(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
-    store = CommsStore()
     profile_home = resolve_profile_home()
+    # Pin data_dir at register() time so background threads never drift across profiles
+    store = CommsStore(data_dir=resolve_default_data_dir())
 
     def _in_scope(fn: Any) -> Any:
         return run_in_profile_secret_scope(fn, profile_home=profile_home)
 
     def _get_config() -> CommsConfig:
-        return read_comms_config_from_ctx(ctx)
+        return _in_scope(lambda: read_comms_config_from_ctx(ctx))
 
     def _set_config(key: str, value: Any) -> None:
-        ctx.set_config(key, value)
+        _in_scope(lambda: ctx.set_config(key, value))
 
     def _profile_name() -> str:
         try:
@@ -98,12 +120,12 @@ def register(ctx: Any) -> None:
 
     def _emit_finding(payload: dict[str, Any]) -> int:
         if hasattr(ctx, "emit"):
-            return int(ctx.emit("finding", payload))
+            return _coerce_emit_count(ctx.emit("finding", payload))
         return 0
 
     def _emit_resolve(payload: dict[str, Any]) -> int:
         if hasattr(ctx, "emit"):
-            return int(ctx.emit("resolve", payload))
+            return _coerce_emit_count(ctx.emit("resolve", payload))
         return 0
 
     controller_holder: list[CommsController] = []
@@ -166,7 +188,7 @@ def register(ctx: Any) -> None:
         sync_realtime=_sync_realtime,
         idle_snapshot_provider=idle_manager.snapshot,
         idle_snapshots_provider=idle_manager.snapshots,
-        llm_triage_caller=_llm_triage_caller if _has_llm_provider() else None,
+        llm_triage_caller=_llm_triage_caller,
         has_llm_provider=_has_llm_provider,
         scope_runner=_in_scope,
     )
@@ -195,6 +217,7 @@ def register(ctx: Any) -> None:
     )
 
     stop_event = threading.Event()
+    poller_thread: threading.Thread | None = None
     init_cfg = _get_config()
 
     if hasattr(ctx, "register_idle_task"):
@@ -212,12 +235,14 @@ def register(ctx: Any) -> None:
             min_idle_hours=max(0.05, float(init_cfg.min_idle_hours)),
             first_run="defer",
         )
-        _start_periodic_poller(controller, _get_config, stop_event)
+        poller_thread = _start_periodic_poller(controller, _get_config, stop_event)
         _sync_realtime()
 
     def _cleanup() -> None:
         stop_event.set()
-        idle_manager.stop()
+        idle_manager.stop(join_timeout=2.0)
+        if poller_thread is not None and poller_thread.is_alive():
+            poller_thread.join(timeout=2.0)
         store.close()
 
     ctx.on_unload(_cleanup)

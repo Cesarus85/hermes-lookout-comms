@@ -38,7 +38,12 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-from .config import CommsConfig, MailConfig, create_verified_ssl_context, resolve_account_env_value
+from .config import (
+    CommsConfig,
+    MailConfig,
+    create_verified_ssl_context,
+    resolve_imap_account_secrets,
+)
 
 
 def default_imap_ssl_factory(host: str, port: int, *, timeout: float = 20.0) -> imaplib.IMAP4_SSL:
@@ -80,6 +85,7 @@ def resolve_imap_credentials(
     cfg: MailConfig,
     *,
     env: Optional[Mapping[str, str]] = None,
+    multi_account: bool = False,
 ) -> tuple[Optional[ImapCredentials], Optional[str]]:
     """Resolve IMAP TLS credentials strictly via Hermes's profile-scoped ``secret_scope``.
 
@@ -88,19 +94,22 @@ def resolve_imap_credentials(
     ``PROACTIVE_IMAP_*`` fallback). Never reads third-party CLI config files or keychains.
     """
     acct = (cfg.account or "").strip()
-    env_host = resolve_account_env_value(env, cfg.imap_host_env, acct)
-    env_user = resolve_account_env_value(env, cfg.imap_user_env, acct)
-    env_pass = resolve_account_env_value(env, cfg.imap_pass_env, acct)
+    is_multi = bool(multi_account or len(cfg.accounts) > 1)
+    env_host, env_user, env_pass, port = resolve_imap_account_secrets(
+        cfg,
+        acct,
+        environ=env,
+        multi_account=is_multi,
+    )
     if env_host and env_user and env_pass:
-        raw_port = resolve_account_env_value(env, "LOOKOUT_IMAP_PORT", acct, "PROACTIVE_IMAP_PORT") or "993"
-        port = int(raw_port) if raw_port.isdigit() else 993
         src = f"env:{acct}" if acct else "env"
         return ImapCredentials(host=env_host, port=port, user=env_user, password=env_pass, source=src), None
 
+    acct_hint = f" for account '{acct}'" if acct else ""
     return (
         None,
         (
-            f"Configure {cfg.imap_host_env}, {cfg.imap_user_env}, and {cfg.imap_pass_env} "
+            f"Configure {cfg.imap_host_env}, {cfg.imap_user_env}, and {cfg.imap_pass_env}{acct_hint} "
             "(via Hermes profile secrets / .env) to enable IMAP IDLE."
         ),
     )
@@ -304,6 +313,7 @@ class ImapIdleWatcher:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._generation = 0
         self._connected = False
         self._host = ""
         self._source = ""
@@ -319,11 +329,13 @@ class ImapIdleWatcher:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
+            self._generation += 1
+            gen = self._generation
             self._stop_event = threading.Event()
             self._last_error = ""
             t = threading.Thread(
                 target=self._run_loop,
-                args=(self._stop_event,),
+                args=(self._stop_event, gen),
                 name="hermes-lookout-comms-imap-idle",
                 daemon=True,
             )
@@ -331,12 +343,17 @@ class ImapIdleWatcher:
             t.start()
             return True
 
-    def stop(self) -> None:
+    def stop(self, *, join_timeout: float = 0.0) -> Optional[threading.Thread]:
         with self._lock:
             ev = self._stop_event
             ev.set()
+            self._generation += 1
             self._connected = False
+            t = self._thread
             self._thread = None
+        if join_timeout > 0 and t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=float(join_timeout))
+        return t
 
     def snapshot(self) -> IdleWatcherSnapshot:
         with self._lock:
@@ -363,8 +380,11 @@ class ImapIdleWatcher:
         event_ts: Optional[int] = None,
         reconnect_inc: bool = False,
         uidnext: Optional[int] = None,
+        gen: Optional[int] = None,
     ) -> None:
         with self._lock:
+            if gen is not None and gen != self._generation:
+                return
             if connected is not None:
                 self._connected = connected
             if host is not None:
@@ -396,16 +416,31 @@ class ImapIdleWatcher:
             return cur_uidnext > prev_uidnext
         return fallback_when_missing
 
-    def _update_uid_markers(self, uidnext: Optional[int], uidvalidity: Optional[int]) -> None:
+    def _update_uid_markers(
+        self,
+        uidnext: Optional[int],
+        uidvalidity: Optional[int],
+        *,
+        gen: Optional[int] = None,
+    ) -> None:
         with self._lock:
+            if gen is not None and gen != self._generation:
+                return
             if uidnext is not None:
                 self._last_uidnext = uidnext
             if uidvalidity is not None:
                 self._last_uidvalidity = uidvalidity
 
-    def _fire_new_mail(self, *, reason: str, host: str, stop_event: threading.Event) -> bool:
+    def _fire_new_mail(
+        self,
+        *,
+        reason: str,
+        host: str,
+        stop_event: threading.Event,
+        gen: Optional[int] = None,
+    ) -> bool:
         """Record event, apply debounce, and invoke callback with explicit error logging."""
-        self._set_state(event_ts=int(time.time()))
+        self._set_state(event_ts=int(time.time()), gen=gen)
         logger.info("IMAP IDLE wake (%s) on %s", reason, host)
         if self._debounce_seconds > 0 and stop_event.wait(self._debounce_seconds):
             return False
@@ -415,33 +450,33 @@ class ImapIdleWatcher:
             logger.warning("IMAP IDLE callback error on %s: %s: %s", host, type(exc).__name__, str(exc)[:160])
         return not stop_event.is_set()
 
-    def _run_loop(self, stop_event: threading.Event) -> None:
+    def _run_loop(self, stop_event: threading.Event, gen: int) -> None:
         backoff = self._initial_backoff_seconds
         while not stop_event.is_set():
             cfg = self._get_mail_config()
             if not cfg.enabled or not cfg.realtime_idle:
-                self._set_state(connected=False)
+                self._set_state(connected=False, gen=gen)
                 return
 
             creds, err = self._cred_resolver(cfg)
             if err or creds is None:
-                self._set_state(connected=False, last_error=err or "No IMAP credentials available")
+                self._set_state(connected=False, last_error=err or "No IMAP credentials available", gen=gen)
                 if stop_event.wait(min(300.0, max(60.0, backoff))):
                     return
                 backoff = min(300.0, backoff * 2.0)
                 continue
 
-            self._set_state(host=creds.host, source=creds.source)
+            self._set_state(host=creds.host, source=creds.source, gen=gen)
             session_started = time.monotonic()
             try:
-                self._watch_session(creds=creds, folder=cfg.folder or "INBOX", stop_event=stop_event)
+                self._watch_session(creds=creds, folder=cfg.folder or "INBOX", stop_event=stop_event, gen=gen)
                 backoff = self._initial_backoff_seconds
             except Exception as exc:
                 elapsed = time.monotonic() - session_started
                 if elapsed >= 60.0:
                     backoff = self._initial_backoff_seconds
                 err_text = f"{type(exc).__name__}: {str(exc)[:140]}"
-                self._set_state(connected=False, last_error=err_text, reconnect_inc=True)
+                self._set_state(connected=False, last_error=err_text, reconnect_inc=True, gen=gen)
                 logger.warning(
                     "IMAP IDLE disconnected from %s after %.0fs (%s); retrying in %.0fs",
                     creds.host,
@@ -453,9 +488,16 @@ class ImapIdleWatcher:
                     return
                 backoff = min(300.0, backoff * 2.0)
 
-        self._set_state(connected=False)
+        self._set_state(connected=False, gen=gen)
 
-    def _watch_session(self, *, creds: ImapCredentials, folder: str, stop_event: threading.Event) -> None:
+    def _watch_session(
+        self,
+        *,
+        creds: ImapCredentials,
+        folder: str,
+        stop_event: threading.Event,
+        gen: Optional[int] = None,
+    ) -> None:
         conn = self._imap_factory(creds.host, creds.port)
         try:
             sock = conn.socket() if hasattr(conn, "socket") else None
@@ -472,8 +514,8 @@ class ImapIdleWatcher:
                 and self._has_uidnext_advanced(cur_uidnext, cur_uidvalidity, fallback_when_missing=True)
             )
             self._has_established_once = True
-            self._update_uid_markers(cur_uidnext, cur_uidvalidity)
-            self._set_state(connected=True, last_error="")
+            self._update_uid_markers(cur_uidnext, cur_uidvalidity, gen=gen)
+            self._set_state(connected=True, last_error="", gen=gen)
             logger.info(
                 "IMAP IDLE connected to %s (%s, folder=%s, exists=%d, uidnext=%s%s)",
                 creds.host,
@@ -486,10 +528,10 @@ class ImapIdleWatcher:
 
             # Reconnect catch-up: if new mail arrived while disconnected, trigger immediately!
             if missed_during_drop and not stop_event.is_set():
-                if not self._fire_new_mail(reason="reconnect_catchup", host=creds.host, stop_event=stop_event):
+                if not self._fire_new_mail(reason="reconnect_catchup", host=creds.host, stop_event=stop_event, gen=gen):
                     return
                 last_exists, cur_uidnext, cur_uidvalidity = _examine_mailbox(conn, folder)
-                self._update_uid_markers(cur_uidnext, cur_uidvalidity)
+                self._update_uid_markers(cur_uidnext, cur_uidvalidity, gen=gen)
 
             while not stop_event.is_set():
                 tag = conn._new_tag()  # standard imaplib tag bytes
@@ -590,40 +632,37 @@ class ImapIdleWatcher:
                 post_exists, post_uidnext, post_uidvalidity = _examine_mailbox(conn, folder)
                 uid_advanced = self._has_uidnext_advanced(post_uidnext, post_uidvalidity, fallback_when_missing=False)
                 last_exists = post_exists
-                self._update_uid_markers(post_uidnext, post_uidvalidity)
+                self._update_uid_markers(post_uidnext, post_uidvalidity, gen=gen)
 
                 if triggered or uid_advanced:
                     reason = "exists_push" if triggered else "uidnext_renew_catchup"
                     for _catchup_round in range(3):
-                        if not self._fire_new_mail(reason=reason, host=creds.host, stop_event=stop_event):
+                        if not self._fire_new_mail(reason=reason, host=creds.host, stop_event=stop_event, gen=gen):
                             return
                         # Catch any second mail that arrived while the scan/Stage-2 LLM triage was running!
+                        prev_exists = last_exists
                         after_exists, after_uidnext, after_uidvalidity = _examine_mailbox(conn, folder)
                         arrived_during_scan = self._has_uidnext_advanced(
                             after_uidnext,
                             after_uidvalidity,
-                            fallback_when_missing=False,
+                            fallback_when_missing=(after_exists > prev_exists),
                         )
                         last_exists = after_exists
-                        self._update_uid_markers(after_uidnext, after_uidvalidity)
+                        self._update_uid_markers(after_uidnext, after_uidvalidity, gen=gen)
                         if not arrived_during_scan:
                             break
                         reason = "arrived_during_scan"
         finally:
-            self._set_state(connected=False)
+            self._set_state(connected=False, gen=gen)
             _close_imap_safely(conn)
 
 
-def _send_imap_id_safe(conn: Any, *, version: str = "1.0.0") -> bool:
-    """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open)."""
+def _send_imap_id_safe(conn: Any, *, version: str = "1.2.1") -> bool:
+    """Send RFC 2971 IMAP ``ID`` right after login (strictly fail-open, zero SocketIO poisoning)."""
     if not (hasattr(conn, "_new_tag") and hasattr(conn, "send") and hasattr(conn, "readline")):
         return False
     sock = conn.socket() if hasattr(conn, "socket") else None
-    prev_timeout = None
     try:
-        if sock is not None and hasattr(sock, "gettimeout"):
-            prev_timeout = sock.gettimeout()
-            sock.settimeout(5.0)
         tag = conn._new_tag()
         tag_bytes = tag if isinstance(tag, bytes) else str(tag).encode("ascii")
         payload = (
@@ -631,7 +670,13 @@ def _send_imap_id_safe(conn: Any, *, version: str = "1.0.0") -> bool:
             + f' ID ("name" "hermes-lookout-comms" "version" "{version}" "vendor" "Hermes Lookout")\r\n'.encode("ascii")
         )
         conn.send(payload)
+        deadline = time.monotonic() + 5.0
         for _ in range(20):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if sock is not None and not _wait_for_readable(conn, sock, min(1.0, remaining)):
+                continue
             line = conn.readline()
             if not line:
                 return False
@@ -640,12 +685,6 @@ def _send_imap_id_safe(conn: Any, *, version: str = "1.0.0") -> bool:
         return False
     except Exception:
         return False
-    finally:
-        if sock is not None and prev_timeout is not None and hasattr(sock, "settimeout"):
-            try:
-                sock.settimeout(prev_timeout)
-            except OSError:
-                pass
 
 
 def _drain_until_tag(
@@ -653,12 +692,14 @@ def _drain_until_tag(
     tag_bytes: bytes,
     *,
     last_exists: int = 0,
-    max_lines: int = 50,
+    max_lines: int = 500,
 ) -> tuple[int, bool, bool]:
     """Read lines until the tagged IDLE completion response arrives.
 
     Returns ``(updated_last_exists, saw_new_mail, saw_bye)`` so untagged events racing
-    with ``DONE`` are never silently discarded.
+    with ``DONE`` are never silently discarded. Raises :class:`ConnectionError` if the
+    tagged completion response does not arrive within *max_lines* so the session reconnects
+    cleanly instead of leaving the IMAP protocol stream desynchronized.
     """
     cur_exists = last_exists
     saw_new = False
@@ -679,7 +720,7 @@ def _drain_until_tag(
                 if cnt > cur_exists:
                     saw_new = True
                 cur_exists = cnt
-    return cur_exists, saw_new, saw_bye
+    raise ConnectionError("IMAP IDLE DONE tag not received; stream desynchronized")
 
 
 class MultiImapIdleManager:
@@ -706,6 +747,7 @@ class MultiImapIdleManager:
                 self.stop()
                 return
             want = list(cfg.mail.effective_accounts())
+            is_multi = len(want) > 1
             want_set = set(want)
             for acct in list(self._watchers.keys()):
                 if acct not in want_set:
@@ -713,8 +755,9 @@ class MultiImapIdleManager:
             for acct in want:
                 watcher = self._watchers.get(acct)
                 if watcher is None:
-                    def _acct_cfg_factory(name: str = acct) -> MailConfig:
-                        return replace(self._get_mail_config(), account=name, accounts=())
+                    def _acct_cfg_factory(name: str = acct, multi: bool = is_multi) -> MailConfig:
+                        base = self._get_mail_config()
+                        return replace(base, account=name, accounts=base.accounts if multi else ())
 
                     watcher = ImapIdleWatcher(
                         get_mail_config=_acct_cfg_factory,
@@ -726,11 +769,23 @@ class MultiImapIdleManager:
                 if not watcher.snapshot().running:
                     watcher.start()
 
-    def stop(self) -> None:
+    def stop(self, *, join_timeout: float = 0.0) -> None:
         with self._lock:
-            for watcher in self._watchers.values():
-                watcher.stop()
+            watchers = list(self._watchers.values())
             self._watchers.clear()
+        threads: list[threading.Thread] = []
+        for watcher in watchers:
+            t = watcher.stop()
+            if t is not None:
+                threads.append(t)
+        if join_timeout > 0:
+            deadline = time.monotonic() + float(join_timeout)
+            for t in threads:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if t.is_alive() and t is not threading.current_thread():
+                    t.join(timeout=rem)
 
     def snapshots(self) -> dict[str, IdleWatcherSnapshot]:
         with self._lock:
