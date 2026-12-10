@@ -13,6 +13,6 @@ description: >-
   (hermes-lookout-comms). Both plugins start safely in shadow mode.
 plugins:
   - repo: https://github.com/Cesarus85/hermes-lookout
-    ref: "b2fb6d5bccc406247f8030e2ba5743e8bc26c4f7"
+    ref: "fd3e79a5551a370393763eee98ff4d8b573f04a0"
   - repo: https://github.com/Cesarus85/hermes-lookout-comms
     ref: "8091d252cab9d910458c3706f30b0f3cfd93f82c"
