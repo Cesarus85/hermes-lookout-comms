@@ -19,7 +19,11 @@ import json
 import re
 from typing import Any, Callable, Optional, Sequence
 
-from .analyzer import CommsFinding, make_mail_finding_from_triage
+from .analyzer import (
+    CommsFinding,
+    is_sensitive_mail_header,
+    make_mail_finding_from_triage,
+)
 from .mail_reader import MailEnvelope
 from .store import CommsStore
 
@@ -60,6 +64,22 @@ TRIAGE_INSTRUCTIONS = (
     '"suggested_action": "short next step"}'
 )
 
+TRIAGE_BATCH_INSTRUCTIONS = (
+    "Classify each numbered unread email from a human sender based ONLY on its From and Subject headers.\n"
+    "Rules:\n"
+    "- Set actionable=true ONLY for concrete requests, chores, personal/work tasks, questions, "
+    "coordination, or plans the user should not miss.\n"
+    "- Set actionable=false for casual greetings/FYI chatter, newsletters, marketing, routine OTP/login codes, "
+    "automated receipts, social notifications, or vague non-actionable notes.\n"
+    "- Set priority='high' ONLY for clearly urgent, emergency, medical, legal, or same-day critical items; "
+    "otherwise use 'normal'.\n"
+    "- Keep 'reason' and 'suggested_action' concise (<= 110 characters each) and never invent details "
+    "that are not in the headers.\n\n"
+    "Return a single JSON object containing one decision per email ID:\n"
+    '{"decisions": [{"id": "1", "actionable": true|false, "priority": "high"|"normal", '
+    '"reason": "short reason", "suggested_action": "short next step"}]}'
+)
+
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.+?)```", re.DOTALL | re.IGNORECASE)
 
@@ -82,6 +102,7 @@ class Stage2TriageResult:
     errors: tuple[str, ...]
     succeeded_calls: int = 0
     provider_errors: int = 0
+    skipped_privacy: int = 0
 
 
 def sanitize_header_field(value: str, *, max_len: int = 200) -> str:
@@ -97,6 +118,15 @@ def build_triage_prompt_input(sender: str, subject: str) -> str:
     safe_from = sanitize_header_field(sender, max_len=160) or "(unknown sender)"
     safe_subj = sanitize_header_field(subject, max_len=200) or "(empty subject)"
     return f"From: {safe_from}\nSubject: {safe_subj}"
+
+
+def build_triage_batch_prompt_input(items: Sequence[tuple[str, str, str]]) -> str:
+    """Build strictly headers-only batch prompt block for multiple ``(id, sender, subject)`` items."""
+    blocks: list[str] = []
+    for item_id, sender, subject in items:
+        safe_id = sanitize_header_field(str(item_id), max_len=16)
+        blocks.append(f"[{safe_id}]\n{build_triage_prompt_input(sender, subject)}")
+    return "\n\n".join(blocks)
 
 
 def triage_cache_key(mail: MailEnvelope) -> str:
@@ -162,6 +192,69 @@ def _extract_json_dict(raw_text: str) -> Optional[dict[str, Any]]:
     return first_dict
 
 
+def _extract_json_value(raw_text: str) -> Any:
+    text = _THINK_BLOCK_RE.sub("", str(raw_text or "")).strip()
+    if not text:
+        return None
+    fenced = _CODE_FENCE_RE.search(text)
+    candidates = [fenced.group(1).strip(), text] if fenced else [text]
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, (dict, list)):
+                return obj
+        except (ValueError, TypeError):
+            pass
+    decoder = json.JSONDecoder()
+    first_val: Any = None
+    pos = 0
+    while pos < len(text):
+        next_obj = text.find("{", pos)
+        next_arr = text.find("[", pos)
+        starts = [i for i in (next_obj, next_arr) if i != -1]
+        if not starts:
+            break
+        idx = min(starts)
+        try:
+            obj, end_idx = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                if any(k in obj for k in ("decisions", "items", "results", "actionable")):
+                    return obj
+                if first_val is None:
+                    first_val = obj
+            elif isinstance(obj, list) and obj:
+                if first_val is None:
+                    first_val = obj
+            pos = max(idx + 1, end_idx)
+            continue
+        except (ValueError, TypeError):
+            pos = idx + 1
+    return first_val
+
+
+def _validate_decision_payload(payload: Any, *, model: str = "") -> Optional[TriageDecision]:
+    if not isinstance(payload, dict):
+        return None
+    actionable = _parse_bool_strict(payload.get("actionable"))
+    if actionable is None:
+        return None
+    raw_prio = str(payload.get("priority") or "normal").strip().lower()
+    priority = "high" if raw_prio == "high" else "normal"
+    reason = sanitize_header_field(str(payload.get("reason") or ""), max_len=140)
+    if not reason:
+        reason = "Detected as actionable by optional AI header triage." if actionable else "No action required."
+    suggested_action = sanitize_header_field(str(payload.get("suggested_action") or ""), max_len=140)
+    if not suggested_action:
+        suggested_action = "Review the email or ask your assistant to summarize or draft a reply."
+    return TriageDecision(
+        actionable=actionable,
+        priority=priority,
+        reason=reason,
+        suggested_action=suggested_action,
+        model=model,
+    )
+
+
 def parse_triage_response(result: Any) -> Optional[TriageDecision]:
     """Parse a structured LLM response into a validated :class:`TriageDecision`.
 
@@ -185,31 +278,56 @@ def parse_triage_response(result: Any) -> Optional[TriageDecision]:
             if isinstance(text_attr, str):
                 payload = _extract_json_dict(text_attr)
 
-    if not isinstance(payload, dict):
+    return _validate_decision_payload(payload, model=model)
+
+
+def parse_triage_batch_response(
+    result: Any,
+    expected_ids: Sequence[str],
+) -> Optional[dict[str, TriageDecision]]:
+    """Parse a batched LLM response into ``{item_id: TriageDecision}``."""
+    model = ""
+    raw_val: Any = None
+    if isinstance(result, (dict, list)):
+        raw_val = result
+    elif isinstance(result, str):
+        raw_val = _extract_json_value(result)
+    elif result is not None:
+        model = str(getattr(result, "model", "") or "").strip()[:80]
+        parsed_attr = getattr(result, "parsed", None)
+        if isinstance(parsed_attr, (dict, list)):
+            raw_val = parsed_attr
+        else:
+            text_attr = getattr(result, "text", None)
+            if isinstance(text_attr, str):
+                raw_val = _extract_json_value(text_attr)
+
+    rows: Optional[list[Any]] = None
+    if isinstance(raw_val, list):
+        rows = raw_val
+    elif isinstance(raw_val, dict):
+        for key in ("decisions", "items", "results"):
+            if isinstance(raw_val.get(key), list):
+                rows = raw_val[key]
+                break
+    if not rows:
         return None
 
-    actionable = _parse_bool_strict(payload.get("actionable"))
-    if actionable is None:
-        return None
-
-    raw_prio = str(payload.get("priority") or "normal").strip().lower()
-    priority = "high" if raw_prio == "high" else "normal"
-
-    reason = sanitize_header_field(str(payload.get("reason") or ""), max_len=140)
-    if not reason:
-        reason = "Detected as actionable by optional AI header triage." if actionable else "No action required."
-
-    suggested_action = sanitize_header_field(str(payload.get("suggested_action") or ""), max_len=140)
-    if not suggested_action:
-        suggested_action = "Review the email or ask your assistant to summarize or draft a reply."
-
-    return TriageDecision(
-        actionable=actionable,
-        priority=priority,
-        reason=reason,
-        suggested_action=suggested_action,
-        model=model,
-    )
+    wanted = {str(eid).strip() for eid in expected_ids if str(eid).strip()}
+    mapped: dict[str, TriageDecision] = {}
+    for entry in rows:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        if raw_id is None:
+            continue
+        eid = str(raw_id).strip().lstrip("#").strip("[]")
+        if eid not in wanted or eid in mapped:
+            continue
+        dec = _validate_decision_payload(entry, model=model)
+        if dec is not None:
+            mapped[eid] = dec
+    return mapped or None
 
 
 def _prioritize_uncached_mails(
@@ -260,11 +378,13 @@ def run_stage2_llm_triage(
     *,
     store: CommsStore,
     llm_caller: Callable[[str, str], Any],
+    batch_llm_caller: Optional[Callable[[Sequence[tuple[str, str, str]]], Any]] = None,
     max_calls: int = 5,
+    privacy_gate: bool = True,
     multi_account: bool = False,
     now_ts: Optional[int] = None,
 ) -> Stage2TriageResult:
-    """Evaluate ambiguous unread human emails via cached, bounded, fail-open LLM triage."""
+    """Evaluate ambiguous unread human emails via cached, batched, privacy-gated, fail-open LLM triage."""
     if not mails:
         return Stage2TriageResult((), 0, 0, 0, ())
 
@@ -282,7 +402,29 @@ def run_stage2_llm_triage(
     consecutive_provider_errors = 0
     cache_hits = 0
     skipped_cap = 0
+    skipped_privacy = 0
     uncached: list[tuple[str, MailEnvelope]] = []
+
+    def _record_decision(cache_key: str, mail: MailEnvelope, decision: TriageDecision) -> None:
+        store.put_triage_cache(
+            cache_key,
+            actionable=decision.actionable,
+            priority=decision.priority,
+            reason=decision.reason,
+            suggested_action=decision.suggested_action,
+            model=decision.model,
+            now_ts=now_ts,
+        )
+        if decision.actionable:
+            findings.append(
+                make_mail_finding_from_triage(
+                    mail,
+                    priority=decision.priority,
+                    reason=decision.reason,
+                    suggested_action=decision.suggested_action,
+                    multi_account=multi_account,
+                )
+            )
 
     # 1. Resolve all cache hits first (0 tokens, never starved by uncached cap)
     for mail in mails:
@@ -300,17 +442,66 @@ def run_stage2_llm_triage(
                         multi_account=multi_account,
                     )
                 )
+        elif privacy_gate and is_sensitive_mail_header(mail.sender, mail.subject):
+            skipped_privacy += 1
         else:
             uncached.append((key, mail))
 
-    # 2. Prioritize uncached candidates newest-first (round-robin across accounts) + fail-fast circuit breaker
+    # 2. Prioritize uncached candidates newest-first (round-robin across accounts)
     prioritized = _prioritize_uncached_mails(uncached, multi_account=multi_account)
-    for idx, (key, mail) in enumerate(prioritized):
+    active_slice = prioritized[:cap]
+    skipped_cap += max(0, len(prioritized) - len(active_slice))
+    remaining_for_single: list[tuple[str, MailEnvelope]] = list(active_slice)
+
+    # 3. Prefer a single batched LLM call when >= 2 emails need triage (up to 5x faster & cheaper!)
+    if batch_llm_caller is not None and len(active_slice) >= 2:
+        batch_payload: list[tuple[str, str, str]] = []
+        id_to_pair: dict[str, tuple[str, MailEnvelope]] = {}
+        for idx, (key, mail) in enumerate(active_slice, start=1):
+            eid = str(idx)
+            batch_payload.append((
+                eid,
+                sanitize_header_field(mail.sender, max_len=160),
+                sanitize_header_field(mail.subject, max_len=200),
+            ))
+            id_to_pair[eid] = (key, mail)
+
+        llm_calls += 1
+        try:
+            raw_batch = batch_llm_caller(batch_payload)
+        except Exception as exc:
+            provider_errors += 1
+            err_msg = f"AI triage skipped ({type(exc).__name__}: {str(exc)[:80]})"
+            if err_msg not in errors:
+                errors.append(err_msg)
+            # Provider failed — fail fast instead of hammering single-item retries
+            remaining_for_single = []
+            skipped_cap += max(0, len(active_slice) - 1)
+        else:
+            parsed_map = parse_triage_batch_response(raw_batch, list(id_to_pair.keys()))
+            if parsed_map:
+                missing: list[tuple[str, MailEnvelope]] = []
+                for eid, pair in id_to_pair.items():
+                    dec = parsed_map.get(eid)
+                    if dec is not None:
+                        succeeded_calls += 1
+                        _record_decision(pair[0], pair[1], dec)
+                    else:
+                        missing.append(pair)
+                remaining_for_single = missing
+            else:
+                err_msg = "AI triage batch response unparseable; falling back to single-item triage"
+                if err_msg not in errors:
+                    errors.append(err_msg)
+                remaining_for_single = list(active_slice)
+
+    # 4. Single-item triage loop (used for 1 mail, non-batch callers, or fallback on missing batch IDs)
+    for idx, (key, mail) in enumerate(remaining_for_single):
         if llm_calls >= cap:
-            skipped_cap += len(prioritized) - idx
+            skipped_cap += len(remaining_for_single) - idx
             break
         if consecutive_provider_errors >= 2:
-            skipped_cap += len(prioritized) - idx
+            skipped_cap += len(remaining_for_single) - idx
             break
 
         safe_sender = sanitize_header_field(mail.sender, max_len=160)
@@ -335,25 +526,7 @@ def run_stage2_llm_triage(
             continue
 
         succeeded_calls += 1
-        store.put_triage_cache(
-            key,
-            actionable=decision.actionable,
-            priority=decision.priority,
-            reason=decision.reason,
-            suggested_action=decision.suggested_action,
-            model=decision.model,
-            now_ts=now_ts,
-        )
-        if decision.actionable:
-            findings.append(
-                make_mail_finding_from_triage(
-                    mail,
-                    priority=decision.priority,
-                    reason=decision.reason,
-                    suggested_action=decision.suggested_action,
-                    multi_account=multi_account,
-                )
-            )
+        _record_decision(key, mail, decision)
 
     return Stage2TriageResult(
         findings=tuple(findings),
@@ -363,4 +536,5 @@ def run_stage2_llm_triage(
         errors=tuple(errors[:3]),
         succeeded_calls=succeeded_calls,
         provider_errors=provider_errors,
+        skipped_privacy=skipped_privacy,
     )

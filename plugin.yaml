@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-lookout-comms
-version: "1.2.1"
+version: "1.3.0"
 label: "Hermes Lookout Mail & Calendar"
 description: >-
   Strictly read-only Email & Calendar companion plugin for Hermes Agent and
@@ -65,7 +65,7 @@ config_schema:
     description: "Consecutive per-source failures before emitting a single degraded health alert (0 = disabled)"
   mail:
     type: object
-    description: "Read-only mail settings (enabled, backend: auto|imap|himalaya|gog, account, accounts, folder, lookback_hours, realtime_idle, llm_triage [default false], max_llm_triage_per_scan [1..20, default 5], vip_senders, ignore_senders)."
+    description: "Read-only mail settings (enabled, backend: auto|imap|himalaya|gog, account, accounts, folder, lookback_hours, realtime_idle, llm_triage [default false], max_llm_triage_per_scan [1..20, default 5], triage_privacy_gate [default true], vip_senders, ignore_senders)."
   calendar:
     type: object
     description: "Read-only calendar settings (enabled, backend: auto|google_oauth|ics|gog, calendar_ids, ics_paths, lookahead_hours, min_buffer_minutes)."

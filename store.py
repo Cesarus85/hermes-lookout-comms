@@ -54,6 +54,18 @@ CREATE TABLE IF NOT EXISTS source_health (
     alert_fingerprint TEXT NOT NULL DEFAULT '',
     alerted_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS watch_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT NOT NULL,
+    pattern_norm TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    matched_count INTEGER NOT NULL DEFAULT 0,
+    last_matched_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_comms_watch_expires
+    ON watch_items (expires_at);
 """
 
 
@@ -552,6 +564,164 @@ class CommsStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute("DELETE FROM source_health")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # ── User watch items ("tell me when X arrives", 0 tokens) ─────────────
+
+    @staticmethod
+    def _normalize_watch_pattern(pattern: str) -> str:
+        return " ".join(str(pattern or "").strip().lower().split())[:180]
+
+    def add_watch_item(
+        self,
+        pattern: str,
+        *,
+        label: str = "",
+        expire_days: int = 30,
+        now_ts: Optional[int] = None,
+    ) -> tuple[int, bool]:
+        """Add or refresh a read-only mail watch item. Returns ``(watch_id, created)``."""
+        clean = " ".join(str(pattern or "").strip().split())[:180]
+        norm = self._normalize_watch_pattern(clean)
+        if not norm:
+            raise ValueError("Watch pattern must not be empty.")
+        clean_label = " ".join(str(label or "").strip().split())[:120]
+        now = int(time.time() if now_ts is None else now_ts)
+        days = max(0, min(int(expire_days), 365))
+        expires_at = (now + days * 86400) if days > 0 else None
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT id FROM watch_items WHERE pattern_norm = ?",
+                    (norm,),
+                ).fetchone()
+                if existing is not None:
+                    wid = int(existing["id"])
+                    conn.execute(
+                        "UPDATE watch_items SET pattern = ?, label = ?, expires_at = ? WHERE id = ?",
+                        (clean, clean_label, expires_at, wid),
+                    )
+                    conn.execute("COMMIT")
+                    return wid, False
+                cur = conn.execute(
+                    """
+                    INSERT INTO watch_items (pattern, pattern_norm, label, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (clean, norm, clean_label, now, expires_at),
+                )
+                conn.execute("COMMIT")
+                return int(cur.lastrowid), True
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_watch_items(
+        self,
+        *,
+        include_expired: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            if include_expired:
+                rows = conn.execute(
+                    "SELECT * FROM watch_items ORDER BY id ASC LIMIT 100"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM watch_items
+                    WHERE expires_at IS NULL OR expires_at > ?
+                    ORDER BY id ASC
+                    LIMIT 100
+                    """,
+                    (now,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_watch_items(self, *, now_ts: Optional[int] = None) -> int:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM watch_items WHERE expires_at IS NULL OR expires_at > ?",
+                    (now,),
+                ).fetchone()[0]
+            )
+
+    def remove_watch_item(self, identifier: str) -> int:
+        """Remove a watch item by numeric ID (e.g. ``3`` / ``#3``) or pattern text."""
+        raw = str(identifier or "").strip()
+        if not raw:
+            return 0
+        id_str = raw[1:].strip() if raw.startswith("#") else raw
+        norm = self._normalize_watch_pattern(raw)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if id_str.isdigit():
+                    cur = conn.execute("DELETE FROM watch_items WHERE id = ?", (int(id_str),))
+                    if cur.rowcount > 0:
+                        conn.execute("COMMIT")
+                        return int(cur.rowcount)
+                cur = conn.execute("DELETE FROM watch_items WHERE pattern_norm = ?", (norm,))
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def clear_watch_items(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM watch_items")
+                conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def record_watch_match(self, watch_id: int, *, now_ts: Optional[int] = None) -> None:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE watch_items
+                    SET matched_count = matched_count + 1, last_matched_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, int(watch_id)),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def prune_expired_watch_items(self, *, now_ts: Optional[int] = None) -> int:
+        now = int(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "DELETE FROM watch_items WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                    (now,),
+                )
                 conn.execute("COMMIT")
                 return int(cur.rowcount)
             except Exception:

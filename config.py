@@ -32,6 +32,7 @@ class MailConfig:
     realtime_idle: bool = False     # RFC 2177 IMAP IDLE (EXAMINE readonly=True)
     llm_triage: bool = False        # Optional Stage 2 AI header triage (From + Subject only; default OFF = 0 tokens)
     max_llm_triage_per_scan: int = 5  # Per-scan cap on uncached Stage 2 LLM calls (1..20)
+    triage_privacy_gate: bool = True  # Skip sensitive headers (banking/PIN/password/medical) before Stage 2 LLM triage
     vip_senders: Tuple[str, ...] = ()
     ignore_senders: Tuple[str, ...] = ()
     imap_host_env: str = "LOOKOUT_IMAP_HOST"
@@ -365,6 +366,7 @@ def load_comms_config(raw: Optional[Mapping[str, Any]] = None) -> CommsConfig:
         realtime_idle=_as_bool(m.get("realtime_idle"), False),
         llm_triage=_as_bool(m.get("llm_triage"), False),
         max_llm_triage_per_scan=_as_int(m.get("max_llm_triage_per_scan"), 5, minimum=1, maximum=20),
+        triage_privacy_gate=_as_bool(m.get("triage_privacy_gate"), True),
         vip_senders=vips,
         ignore_senders=ignore,
         imap_host_env=str(m.get("imap_host_env") or "LOOKOUT_IMAP_HOST").strip(),

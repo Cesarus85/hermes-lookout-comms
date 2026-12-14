@@ -45,6 +45,7 @@ class CommsScanResult:
     triage_cache_hits: int = 0
     triage_promoted: int = 0
     triage_skipped_cap: int = 0
+    triage_skipped_privacy: int = 0
     degraded_sources: tuple[str, ...] = ()
 
 
@@ -118,6 +119,7 @@ class CommsController:
         idle_snapshot_provider: Optional[Callable[[], IdleWatcherSnapshot]] = None,
         idle_snapshots_provider: Optional[Callable[[], dict[str, IdleWatcherSnapshot]]] = None,
         llm_triage_caller: Optional[Callable[[str, str], Any]] = None,
+        llm_triage_batch_caller: Optional[Callable[[Any], Any]] = None,
         has_llm_provider: Optional[Callable[[], bool]] = None,
         scope_runner: Optional[Callable[[Callable[[], Any]], Any]] = None,
     ) -> None:
@@ -137,6 +139,7 @@ class CommsController:
         self._idle_snapshot_provider = idle_snapshot_provider
         self._idle_snapshots_provider = idle_snapshots_provider
         self._llm_triage_caller = llm_triage_caller
+        self._llm_triage_batch_caller = llm_triage_batch_caller
         self._has_llm_provider = has_llm_provider or (lambda: llm_triage_caller is not None)
         self._scope_runner = scope_runner or run_in_profile_secret_scope
         self._scan_lock = threading.Lock()
@@ -194,15 +197,26 @@ class CommsController:
 
         accounts = cfg.mail.effective_accounts()
         multi_account = len(accounts) > 1
+        try:
+            self._store.prune_expired_watch_items(now_ts=now_ts)
+        except Exception:
+            pass
+        active_watches = self._store.list_watch_items(include_expired=False, now_ts=now_ts)
         findings, analyze_stats = analyze_comms_with_stats(
             mails=mails,
             events=events,
             min_buffer_minutes=cfg.calendar.min_buffer_minutes,
             ignore_senders=cfg.mail.ignore_senders,
             vip_senders=cfg.mail.vip_senders,
+            watch_items=active_watches,
             multi_account=multi_account,
             now_dt=now_dt,
         )
+        for wid in analyze_stats.matched_watch_ids:
+            try:
+                self._store.record_watch_match(wid, now_ts=now_ts)
+            except Exception:
+                pass
 
         triage_calls = 0
         triage_succeeded = 0
@@ -210,6 +224,7 @@ class CommsController:
         triage_cache_hits = 0
         triage_promoted = 0
         triage_skipped_cap = 0
+        triage_skipped_privacy = 0
         triage_errors: list[str] = []
         if cfg.mail.llm_triage and analyze_stats.ambiguous_human_mails:
             if self._llm_triage_caller is not None and self._has_llm_provider():
@@ -217,7 +232,9 @@ class CommsController:
                     analyze_stats.ambiguous_human_mails,
                     store=self._store,
                     llm_caller=self._llm_triage_caller,
+                    batch_llm_caller=self._llm_triage_batch_caller,
                     max_calls=cfg.mail.max_llm_triage_per_scan,
+                    privacy_gate=cfg.mail.triage_privacy_gate,
                     multi_account=multi_account,
                     now_ts=now_ts,
                 )
@@ -227,6 +244,7 @@ class CommsController:
                 triage_cache_hits = triage_res.cache_hits
                 triage_promoted = len(triage_res.findings)
                 triage_skipped_cap = triage_res.skipped_cap
+                triage_skipped_privacy = triage_res.skipped_privacy
                 findings.extend(triage_res.findings)
                 triage_errors.extend(triage_res.errors)
                 errors.extend(triage_res.errors)
@@ -314,6 +332,7 @@ class CommsController:
             triage_cache_hits=triage_cache_hits,
             triage_promoted=triage_promoted,
             triage_skipped_cap=triage_skipped_cap,
+            triage_skipped_privacy=triage_skipped_privacy,
             degraded_sources=tuple(degraded_sources),
         )
 
@@ -555,6 +574,8 @@ class CommsController:
             return self._handle_sender_list("vip", tokens[1:])
         if sub == "ignore":
             return self._handle_sender_list("ignore", tokens[1:])
+        if sub == "watch":
+            return self._handle_watch(tokens[1:])
         if sub == "warmup":
             return self._handle_warmup(tokens[1:])
         if sub == "realtime":
@@ -835,18 +856,75 @@ class CommsController:
             )
         return "Realtime email watching (`IMAP IDLE`) is now **`off`** (periodic interval scan continues)."
 
+    def _handle_watch(self, args: list[str]) -> str:
+        now_ts = int(self._now_provider().timestamp())
+        self._store.prune_expired_watch_items(now_ts=now_ts)
+        if not args or args[0].lower() == "list":
+            items = self._store.list_watch_items(include_expired=False, now_ts=now_ts)
+            if not items:
+                return (
+                    "No active mail watch items configured (0-token alerts when a matching email arrives).\n"
+                    "Usage: `/comms watch [list | add <keywords/sender> [--days N] | remove <id|pattern> | clear]`"
+                )
+            lines = [f"**Active Mail Watch Items ({len(items)}):** *(always pass as `[HIGH]`, 0 LLM tokens)*"]
+            for it in items:
+                exp = format_timestamp(int(it["expires_at"])) if it.get("expires_at") else "no expiry"
+                hits = int(it.get("matched_count") or 0)
+                hit_note = f", matched {hits}×" if hits else ""
+                lines.append(f"- `#{it['id']}` `{it['pattern']}` (expires: {exp}{hit_note})")
+            return "\n".join(lines)
+
+        action = args[0].lower()
+        if action == "clear":
+            cleared = self._store.clear_watch_items()
+            return f"Cleared `{cleared}` active mail watch item(s)."
+        if action == "add" and len(args) >= 2:
+            expire_days = 30
+            pattern_parts: list[str] = []
+            idx = 1
+            while idx < len(args):
+                tok = args[idx]
+                if tok in {"--days", "-d"} and idx + 1 < len(args) and args[idx + 1].isdigit():
+                    expire_days = max(0, min(int(args[idx + 1]), 365))
+                    idx += 2
+                    continue
+                if tok.lower().startswith("days=") and tok.split("=", 1)[1].isdigit():
+                    expire_days = max(0, min(int(tok.split("=", 1)[1]), 365))
+                    idx += 1
+                    continue
+                pattern_parts.append(tok)
+                idx += 1
+            pattern = " ".join(pattern_parts).strip()
+            if not pattern:
+                return "Usage: `/comms watch add <keywords/sender> [--days N]`"
+            wid, created = self._store.add_watch_item(pattern, expire_days=expire_days, now_ts=now_ts)
+            verb = "Added" if created else "Updated"
+            exp_desc = f"for `{expire_days}d`" if expire_days > 0 else "without expiry"
+            return (
+                f"{verb} mail watch item `#{wid}`: **`{pattern}`** ({exp_desc}, `[HIGH]` priority, 0 tokens)."
+            )
+        if action in {"remove", "rm", "delete", "del"} and len(args) >= 2:
+            ident = " ".join(args[1:]).strip()
+            removed = self._store.remove_watch_item(ident)
+            if removed <= 0:
+                return f"Watch item `{ident}` was not found."
+            return f"Removed watch item `{ident}`."
+        return "Usage: `/comms watch [list | add <keywords/sender> [--days N] | remove <id|pattern> | clear]`"
+
     def _handle_triage(self, args: list[str]) -> str:
         cfg = self._get_config().mail
         cached = self._store.count_triage_cache()
         llm_ready = "ready (`ctx.llm`)" if self._has_llm_provider() else "unavailable in this context"
+        privacy_state = "on (skips banking/PIN/password/medical headers)" if cfg.triage_privacy_gate else "off (local/trusted model)"
         if not args or args[0].lower() == "status":
             state = "on" if cfg.llm_triage else "off (0 tokens)"
             return "\n".join([
                 f"**Optional Stage 2 AI Header Triage:** `{state}`",
-                f"- Per-scan cap: `{cfg.max_llm_triage_per_scan}` uncached ambiguous human mail(s) | Cached decisions: `{cached}` | Host LLM: {llm_ready}",
-                "- Scope: strictly headers-only (`From` + `Subject`, never bodies); bulk, promo, VIP & Stage 1 matches never hit the LLM.",
+                f"- Per-scan cap: `{cfg.max_llm_triage_per_scan}` uncached ambiguous human mail(s) (batched 1 call/scan) | Cached decisions: `{cached}` | Host LLM: {llm_ready}",
+                f"- Privacy gate: `{privacy_state}`",
+                "- Scope: strictly headers-only (`From` + `Subject`, never bodies); bulk, promo, OTP codes, VIP, Watch & Stage 1 matches never hit the LLM.",
                 "- Model routing: follows Hermes default unless pinned under `auxiliary.lookout_mail_triage` in `config.yaml`.",
-                "- Usage: `/comms triage <on|off|status|limit <1..20>|clear-cache>`",
+                "- Usage: `/comms triage <on|off|status|limit <1..20>|privacy <on|off>|clear-cache>`",
             ])
 
         action = args[0].lower()
@@ -854,15 +932,24 @@ class CommsController:
             self._set_config("mail.llm_triage", True)
             return (
                 "Optional Stage 2 **AI Header Triage** is now **`on`**.\n"
-                f"- Strictly headers-only (`From` + `Subject`, never email bodies), cached per email in `comms.db`, "
-                f"max `{cfg.max_llm_triage_per_scan}` uncached call(s)/scan.\n"
-                "- Bulk/newsletters, promo subjects, VIPs, and Stage 1 keyword/time matches remain 0 tokens.\n"
+                f"- Strictly headers-only (`From` + `Subject`, never email bodies), batched into 1 LLM call/scan, cached per email in `comms.db`, "
+                f"max `{cfg.max_llm_triage_per_scan}` uncached mail(s)/scan.\n"
+                f"- Privacy gate: `{privacy_state}` (toggle with `/comms triage privacy on|off`).\n"
+                "- Bulk/newsletters, promo subjects, routine OTP codes, VIPs, Watch items, and Stage 1 matches remain 0 tokens.\n"
                 "- Run `/comms scan` to evaluate already-unread ambiguous emails right now (new arrivals are triaged automatically).\n"
                 "- Tip: optionally pin a fast or local model under `auxiliary.lookout_mail_triage` in `config.yaml`."
             )
         if action == "off":
             self._set_config("mail.llm_triage", False)
             return "Optional Stage 2 **AI Header Triage** is now **`off`** (back to 100% 0-token Stage 1 deterministic rules)."
+        if action == "privacy":
+            if len(args) < 2 or args[1].lower() not in {"on", "off"}:
+                return f"Current Stage 2 privacy gate: `{privacy_state}` (usage: `/comms triage privacy <on|off>`)."
+            enabled = args[1].lower() == "on"
+            self._set_config("mail.triage_privacy_gate", enabled)
+            if enabled:
+                return "Stage 2 AI triage **privacy gate** is now **`on`** (sensitive banking/PIN/password/medical headers stay local)."
+            return "Stage 2 AI triage **privacy gate** is now **`off`** (all ambiguous headers may be sent to the configured triage model)."
         if action == "limit" and len(args) >= 2:
             try:
                 val = int(args[1])
@@ -875,7 +962,7 @@ class CommsController:
         if action in {"clear-cache", "clear_cache", "clear"}:
             cleared = self._store.clear_triage_cache()
             return f"Cleared `{cleared}` cached Stage 2 AI triage decision(s)."
-        return "Usage: `/comms triage <on|off|status|limit <1..20>|clear-cache>`"
+        return "Usage: `/comms triage <on|off|status|limit <1..20>|privacy <on|off>|clear-cache>`"
 
     def _format_realtime_summary(self, cfg: CommsConfig) -> str:
         if not cfg.mail.realtime_idle:
@@ -955,14 +1042,15 @@ class CommsController:
         accts = ", ".join(a or "default" for a in cfg.mail.effective_accounts())
         cal_ids = ", ".join(cfg.calendar.calendar_ids)
         triage_desc = (
-            f"on (headers-only, max={cfg.mail.max_llm_triage_per_scan}/scan, cached={self._store.count_triage_cache()})"
+            f"on (batched headers-only, max={cfg.mail.max_llm_triage_per_scan}/scan, privacy={'on' if cfg.mail.triage_privacy_gate else 'off'}, cached={self._store.count_triage_cache()})"
             if cfg.mail.llm_triage
             else "off (0 tokens)"
         )
+        watch_count = self._store.count_watch_items(now_ts=int(self._now_provider().timestamp()))
         return "\n".join([
             f"**hermes-lookout-comms** (profile `{self._profile_name_provider()}`)",
             f"- Mode: `{cfg.mode}` | Event bridge: {bridge}",
-            f"- Email (read-only): `{'on' if cfg.mail.enabled else 'off'}` (backend={cfg.mail.backend}, accounts={accts}, vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)})",
+            f"- Email (read-only): `{'on' if cfg.mail.enabled else 'off'}` (backend={cfg.mail.backend}, accounts={accts}, vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}, watch={watch_count})",
             f"- Stage 2 AI header triage (opt-in): `{triage_desc}`",
             f"- Realtime email (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
             f"- Calendar (read-only): `{'on' if cfg.calendar.enabled else 'off'}` (backend={cfg.calendar.backend}, calendars=[{cal_ids}], lookahead={cfg.calendar.lookahead_hours}h)",
@@ -974,11 +1062,22 @@ class CommsController:
         resolved_part = f" | Auto-resolved: `{res.resolved_count}`" if res.resolved_count else ""
         filtered_part = f" | Filtered: `{res.filter_summary}`" if res.filter_summary else ""
         triage_part = ""
-        if res.triage_calls or res.triage_cache_hits or res.triage_promoted or res.triage_skipped_cap:
-            cap_note = f", {res.triage_skipped_cap} deferred" if res.triage_skipped_cap else ""
+        if (
+            res.triage_calls
+            or res.triage_cache_hits
+            or res.triage_promoted
+            or res.triage_skipped_cap
+            or res.triage_skipped_privacy
+        ):
+            extra_notes: list[str] = []
+            if res.triage_skipped_cap:
+                extra_notes.append(f"{res.triage_skipped_cap} deferred")
+            if res.triage_skipped_privacy:
+                extra_notes.append(f"{res.triage_skipped_privacy} privacy-skipped")
+            extra_str = (", " + ", ".join(extra_notes)) if extra_notes else ""
             triage_part = (
                 f" | AI triage: `{res.triage_calls} call(s), {res.triage_cache_hits} cached, "
-                f"{res.triage_promoted} promoted{cap_note}`"
+                f"{res.triage_promoted} promoted{extra_str}`"
             )
         lines = [
             "**Read-Only Mail & Calendar Scan complete**",
@@ -1035,14 +1134,15 @@ class CommsController:
         )
         has_ics_url = bool(resolve_env_value(None, cfg.calendar.ics_url_env))
         accts = ", ".join(a or "default" for a in eff_accounts)
+        watch_count = self._store.count_watch_items(now_ts=int(self._now_provider().timestamp()))
         return "\n".join([
             f"hermes-lookout-comms doctor (profile: {self._profile_name_provider()})",
             f"  mode:                  {cfg.mode}",
             f"  data_dir:              {self._store.data_dir} (isolated plugin-data)",
             f"  lookout_core_bridge:   {'connected' if self._has_proactive_core() else 'standalone (hermes-lookout not loaded)'}",
             f"  mail_backends_found:   imap_secrets={imap_summary}, himalaya={has_him} (accounts=[{accts}]), gog={has_gog}",
-            f"  sender_rules:          vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}",
-            f"  ai_header_triage:      {'on' if cfg.mail.llm_triage else 'off'} (headers-only From+Subject, max={cfg.mail.max_llm_triage_per_scan}/scan, cached={self._store.count_triage_cache()}, ctx.llm={'ready' if self._has_llm_provider() else 'unavailable'})",
+            f"  sender_rules:          vip={len(cfg.mail.vip_senders)}, ignore={len(cfg.mail.ignore_senders)}, watch={watch_count}",
+            f"  ai_header_triage:      {'on' if cfg.mail.llm_triage else 'off'} (batched From+Subject, max={cfg.mail.max_llm_triage_per_scan}/scan, privacy_gate={'on' if cfg.mail.triage_privacy_gate else 'off'}, cached={self._store.count_triage_cache()}, ctx.llm={'ready' if self._has_llm_provider() else 'unavailable'})",
             f"  cal_backends_found:    google_oauth=hermes-managed (`hermes auth add hermes-lookout-comms:google-calendar`, ids={list(cfg.calendar.calendar_ids)}), ics_url_secret={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
             f"  source_health:         {self._format_health_summary(cfg)}",
             f"  write_permissions:     NONE (strictly read-only: never sends mail, never sets \\Seen, never edits events)",
@@ -1075,10 +1175,11 @@ class CommsController:
             "- `/comms warmup [limit]` — read-only header scan suggesting recurring human VIP candidates (0 tokens)",
             "- `/comms vip [list|add <addr>|remove <addr>|clear]` — VIP senders (always pass through as `[HIGH]`)",
             "- `/comms ignore [list|add <addr>|remove <addr>|clear]` — ignored senders (always dropped)",
+            "- `/comms watch [list|add <keywords/sender> [--days N]|remove <id|pattern>|clear]` — 0-token watch items (`[HIGH]` when matching mail arrives)",
             "- `/comms mail <on|off|account <name>|accounts [list|add|remove|clear]>` — manage email accounts",
             "- `/comms calendar <on|off|list|add <id>|remove <id>|discover>` — manage & discover calendars",
             "- `/comms realtime <on|off|status>` — realtime email via `IMAP IDLE` (`EXAMINE INBOX`, read-only)",
-            "- `/comms triage <on|off|status|limit <1..20>|clear-cache>` — optional Stage 2 AI header triage (`From` + `Subject` only, default `off`)",
+            "- `/comms triage <on|off|status|limit <1..20>|privacy <on|off>|clear-cache>` — optional Stage 2 batched AI header triage (`From` + `Subject` only, default `off`)",
             "- `/comms interval <hours>` — set fallback scan interval (e.g. `0.5` = 30 min)",
             "- `/comms health [status|threshold <0..50>|reset]` — inspect per-source degraded failure counters & alert threshold",
             "- `/comms doctor` — inspect detected backends & read-only guarantees",
@@ -1105,6 +1206,8 @@ class CommsController:
         p_vip.add_argument("args", nargs="*")
         p_ign = sub.add_parser("ignore", help="Manage ignored senders (list | add | remove | clear)")
         p_ign.add_argument("args", nargs="*")
+        p_watch = sub.add_parser("watch", help="Manage 0-token mail watch items (list | add | remove | clear)")
+        p_watch.add_argument("args", nargs="*")
         p_mail = sub.add_parser("mail", help="Manage mail accounts (on | off | account | accounts)")
         p_mail.add_argument("args", nargs="*")
         p_cal = sub.add_parser("calendar", help="Manage calendars (on | off | list | add | remove | discover)")
@@ -1152,6 +1255,9 @@ class CommsController:
             return 0
         if cmd == "ignore":
             print(self._handle_sender_list("ignore", [str(a) for a in getattr(args, "args", [])]))
+            return 0
+        if cmd == "watch":
+            print(self._handle_watch([str(a) for a in getattr(args, "args", [])]))
             return 0
         if cmd == "mail":
             print(self._handle_mail([str(a) for a in getattr(args, "args", [])]))

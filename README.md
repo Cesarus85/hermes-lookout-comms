@@ -25,9 +25,9 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
 
 ---
 
-## 2-Stage Hybrid Detection Architecture (`v1.2.1`)
+## 2-Stage Hybrid Detection Architecture (`v1.3.0`)
 
-`hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters or obvious signals:
+`hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters, routine OTP codes, or obvious signals:
 
 ```text
 Unread Mail Envelope (From + Subject only — never bodies)
@@ -35,18 +35,21 @@ Unread Mail Envelope (From + Subject only — never bodies)
    ├─► Stage 1: Deterministic Engine (ALWAYS ON — 0 LLM tokens)
    │     1. Mail ↔ Calendar Clash (reschedule/cancel matching an upcoming event)   → [HIGH] Finding
    │     2. Ignore Senders (/comms ignore)                                       → Dropped
-   │     3. VIP Senders (/comms vip)                                             → [HIGH] VIP Mail
-   │     4. Bulk / Newsletter / NoReply (except urgent transactional alerts)     → Dropped
-   │     5. Calendar-Invite Cross-Check (accepted in calendar → zero duplicates) → Skipped / Tailored
-   │     6. Keywords, German compounds & human time/day cues (promo-guarded)     → Important Mail
-   │     7. Promo / Marketing subjects (Rabatt, Sale, % off, Newsletter, …)      → Dropped
+   │     3. Watch Items (/comms watch — "tell me when X arrives")                → [HIGH] Watch Match
+   │     4. VIP Senders (/comms vip)                                             → [HIGH] VIP Mail
+   │     5. Routine OTP / 2FA Verification Codes (keeping real security alerts)  → Dropped
+   │     6. Bulk / Newsletter / NoReply (except urgent transactional alerts)     → Dropped
+   │     7. Calendar-Invite Cross-Check (accepted in calendar → zero duplicates) → Skipped / Tailored
+   │     8. Keywords, German compounds & human time/day cues (promo-guarded)     → Important Mail
+   │     9. Promo / Marketing subjects (Rabatt, Sale, % off, Newsletter, …)      → Dropped
    │
    └─► Remaining Ambiguous Human Email (no Stage 1 keyword or time cue)
          │
          ├─ Stage 2 OFF (default): Skipped cleanly (0 tokens) — reported in `/comms scan` filter summary
          └─ Stage 2 ON (/comms triage on):
               • Checks persistent SQLite cache (`triage_cache` in `comms.db`) first → 0 tokens on repeat scans
-              • Evaluates up to `max_llm_triage_per_scan` (default 5) uncached human mails via Hermes `ctx.llm`
+              • Privacy gate (`triage_privacy_gate: true` default): keeps sensitive banking/PIN/password/medical headers local
+              • Batches up to `max_llm_triage_per_scan` (default 5) uncached human mails into ONE Hermes `ctx.llm` call
               • Sends ONLY `From` + `Subject` (max 160 / 200 chars, newlines stripped)
               • Caches both positive & negative decisions for 30 days (fail-open on errors/timeouts)
               • Actionable results emit `AI Triage Mail: …` with full read/archive auto-resolve!
@@ -76,11 +79,15 @@ Some real-world human emails contain neither a keyword nor a date — for exampl
 Enable optional Stage 2 AI header triage when you want semantic judgment on those remaining ambiguous human emails:
 
 ```text
-/comms triage on           # Enable opt-in Stage 2 AI header triage
-/comms triage limit 5      # Cap uncached LLM calls per scan (1..20, default 5)
-/comms triage status       # Inspect toggle, cap, cache size & host ctx.llm readiness
-/comms triage clear-cache  # Clear cached decisions (e.g. after switching models)
-/comms triage off          # Return to 100% 0-token Stage 1 deterministic mode
+/comms triage on              # Enable opt-in Stage 2 batched AI header triage (1 call/scan)
+/comms triage limit 5         # Cap uncached mails per scan (1..20, default 5)
+/comms triage privacy on|off  # Keep sensitive banking/PIN/password/medical headers local (default: on)
+/comms triage status          # Inspect toggle, cap, privacy gate, cache size & host ctx.llm readiness
+/comms triage clear-cache     # Clear cached decisions (e.g. after switching models)
+/comms triage off             # Return to 100% 0-token Stage 1 deterministic mode
+/comms watch add Dana contract --days 14   # 0-token [HIGH] watch item ("tell me when X arrives")
+/comms watch list             # List active watch items
+/comms watch remove 1         # Remove watch item by ID or pattern
 ```
 
 Or toggle it with one click in the **`hermes-lookout` Web Dashboard / Native Desktop Panel** (*Mail & Calendar* tab) or naturally in chat (*"turn on AI mail header triage"*).

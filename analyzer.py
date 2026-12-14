@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from email.utils import parseaddr
 import hashlib
 import re
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .calendar_reader import CalendarEvent
 from .mail_reader import MailEnvelope
@@ -84,6 +84,51 @@ _PROMO_SUBJECT_RE = re.compile(
     r"newsletter|gewinnspiel|werbung|sonderangebot|flash\s+deal|limited\s+time\s+offer|unsubscribe)",
     re.IGNORECASE,
 )
+
+# Routine one-time login / 2FA verification codes (0-token noise guard — never waste AI triage
+# calls or trigger false alerts on routine OTPs, while keeping genuine account security incidents).
+_OTP_CODE_SUBJECT_RE = re.compile(
+    r"(?:\b(?:verification|security|login|sign-?in|auth(?:entication)?|confirmation|"
+    r"pass|access|single-?use|one-?time|2fa|mfa)\s+code\b"
+    r"|\b(?:one-?time\s+(?:password|passcode|pin|link)|otp\b|magic\s+link)\b"
+    r"|\b(?:bestätigungscode|sicherheitscode|anmeldecode|verifizierungscode|"
+    r"einmalpasswort|einmalcode|einmal-?pin|zugangscode|freischaltcode|"
+    r"(?:photo|push|sms-?|m)?tan(?:-?code)?)\b"
+    r"|\b(?:your|ihr|dein)\s+(?:code|pin|passcode)\s*(?:is|ist|:)\s*\d{4,8}\b"
+    r"|^\s*\d{6,8}\s+(?:is\s+your|ist\s+ihr|ist\s+dein)\b)",
+    re.IGNORECASE,
+)
+
+# Genuine account-compromise / security warnings that must NEVER be suppressed by the OTP filter.
+_SECURITY_INCIDENT_RE = re.compile(
+    r"(?:\b(?:unusual|unauthorized|suspicious|unrecognized|blocked)\s+(?:sign-?in|login|access|activity)\b"
+    r"|\b(?:new\s+device\s+signed\s+in|password\s+(?:changed|was\s+changed)|account\s+(?:locked|suspended|compromised))\b"
+    r"|\b(?:verdächtige[nr]?\s+(?:anmeldung|aktivität|zugriff)|unbekanntes\s+gerät|"
+    r"passwort\s+(?:wurde\s+)?geändert|konto\s+gesperrt|wordfence\s+alert)\b)",
+    re.IGNORECASE,
+)
+
+# Sensitive header patterns guarded from leaving the machine to external Stage 2 LLM triage
+# when mail.triage_privacy_gate is enabled (Stage 1 local deterministic rules still apply!).
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?:\b(?:kontoauszug|finanzübersicht|kreditkarte|depotauszug|wertpapierabrechnung|"
+    r"steuer-?id|steuerbescheid|gehaltsabrechnung|lohnabrechnung|pin-?brief|puk|tan-?brief|"
+    r"bank\s+statement|credit\s+card|tax\s+return|payslip|pay\s+stub|iban|"
+    r"passwort\s+zurücksetzen|password\s+reset|reset\s+(?:your\s+)?password|"
+    r"recovery\s+key|wiederherstellungsschlüssel|api[\s_-]?key|access\s+token|"
+    r"secret\s+key|private\s+key|seed\s+phrase|backup\s+codes?|"
+    r"laborergebnis|laborbefund|arztbefund|blutwerte|befundbericht|"
+    r"lab\s+results?|test\s+results?|medical\s+record|patient\s+portal|"
+    r"prescription\s+ready|rezept\s+bereit)\b"
+    r"|\bDE\d{2}\s?\d{4}\s?\d{4}\s?\d{4}\b"
+    r"|\b(?:\d{4}[-\s]){3}\d{4}\b)",
+    re.IGNORECASE,
+)
+
+_WATCH_STOPWORDS = frozenset({
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "und", "oder", "von", "mit", "für", "aus", "bei",
+    "the", "and", "for", "from", "with", "about", "when", "that", "this", "mail", "email", "emails",
+})
 
 _RESCHEDULE_MAIL_RE = re.compile(
     r"\b(?:verschoben|verschieben|abgesagt|absage|neuer\s+termin|terminänderung|"
@@ -199,7 +244,9 @@ class AnalyzeStats:
     filtered_bulk: int = 0
     filtered_no_signal: int = 0
     filtered_accepted_invite: int = 0
+    filtered_otp: int = 0
     ambiguous_human_mails: tuple[MailEnvelope, ...] = ()
+    matched_watch_ids: tuple[int, ...] = ()
 
     def format_summary(self) -> str:
         parts: list[str] = []
@@ -207,11 +254,62 @@ class AnalyzeStats:
             parts.append(f"{self.filtered_no_signal} no-signal")
         if self.filtered_bulk:
             parts.append(f"{self.filtered_bulk} bulk/newsletter")
+        if self.filtered_otp:
+            parts.append(f"{self.filtered_otp} otp/code")
         if self.filtered_ignored:
             parts.append(f"{self.filtered_ignored} ignored")
         if self.filtered_accepted_invite:
             parts.append(f"{self.filtered_accepted_invite} accepted-invite")
         return ", ".join(parts)
+
+
+def is_otp_mail_subject(subject: str) -> bool:
+    """Return True for routine 2FA/OTP/login-code emails (never suppressing security incidents)."""
+    text = str(subject or "").strip()
+    if not text:
+        return False
+    if _SECURITY_INCIDENT_RE.search(text):
+        return False
+    return bool(_OTP_CODE_SUBJECT_RE.search(text))
+
+
+def is_sensitive_mail_header(sender: str, subject: str) -> bool:
+    """Return True if headers contain sensitive banking/credential/medical terms for privacy gating."""
+    combined = f"{sender or ''} {subject or ''}".strip()
+    if not combined:
+        return False
+    return bool(_SENSITIVE_HEADER_RE.search(combined))
+
+
+def match_watch_item(
+    mail: MailEnvelope,
+    watch_items: Sequence[Mapping[str, Any]],
+) -> Optional[Mapping[str, Any]]:
+    """Return the first active user watch item matching *mail* headers (0 tokens).
+
+    Matches either a direct case-insensitive substring of the pattern OR an order-independent
+    keyword match where every significant token (>= 3 chars) of a multi-word watch phrase
+    appears in ``From + Subject``.
+    """
+    if not watch_items:
+        return None
+    haystack = f"{mail.sender or ''} {mail.subject or ''}".lower()
+    if not haystack.strip():
+        return None
+    for item in watch_items:
+        pattern = " ".join(str(item.get("pattern") or "").strip().lower().split())
+        if not pattern:
+            continue
+        if pattern in haystack:
+            return item
+        words = [
+            w
+            for w in _WORD_RE.findall(pattern)
+            if w not in _WATCH_STOPWORDS
+        ]
+        if len(words) >= 2 and all(w in haystack for w in words):
+            return item
+    return None
 
 
 def _mail_fp_core(mail: MailEnvelope, *, multi_account: bool = False) -> str:
@@ -313,6 +411,7 @@ def analyze_comms(
     min_buffer_minutes: int = 15,
     ignore_senders: Iterable[str] = (),
     vip_senders: Iterable[str] = (),
+    watch_items: Sequence[Mapping[str, Any]] = (),
     multi_account: bool = False,
     now_dt: datetime | None = None,
 ) -> list[CommsFinding]:
@@ -323,6 +422,7 @@ def analyze_comms(
         min_buffer_minutes=min_buffer_minutes,
         ignore_senders=ignore_senders,
         vip_senders=vip_senders,
+        watch_items=watch_items,
         multi_account=multi_account,
         now_dt=now_dt,
     )
@@ -336,6 +436,7 @@ def analyze_comms_with_stats(
     min_buffer_minutes: int = 15,
     ignore_senders: Iterable[str] = (),
     vip_senders: Iterable[str] = (),
+    watch_items: Sequence[Mapping[str, Any]] = (),
     multi_account: bool = False,
     now_dt: datetime | None = None,
 ) -> tuple[list[CommsFinding], AnalyzeStats]:
@@ -348,7 +449,9 @@ def analyze_comms_with_stats(
     f_bulk = 0
     f_no_signal = 0
     f_accepted_inv = 0
+    f_otp = 0
     ambiguous_human: list[MailEnvelope] = []
+    matched_watch_ids: list[int] = []
 
     # Declined calendar events must not cause false clashes, overlaps, or upcoming alerts
     active_events = [ev for ev in events if str(ev.response_status or "").strip().lower() != "declined"]
@@ -491,7 +594,18 @@ def analyze_comms_with_stats(
             continue
 
         is_vip = any(vip in sender_low for vip in extra_vips)
-        if not is_vip:
+        matched_watch = match_watch_item(mail, watch_items)
+        if matched_watch is not None and matched_watch.get("id") is not None:
+            try:
+                wid = int(matched_watch["id"])
+                if wid not in matched_watch_ids:
+                    matched_watch_ids.append(wid)
+            except (TypeError, ValueError):
+                pass
+        if not is_vip and matched_watch is None:
+            if is_otp_mail_subject(mail.subject):
+                f_otp += 1
+                continue
             is_bulk = _is_bulk_sender(mail.sender)
             is_tx_urgent = bool(_TRANSACTIONAL_URGENT_RE.search(mail.subject))
             is_promo = bool(_PROMO_SUBJECT_RE.search(mail.subject))
@@ -512,6 +626,7 @@ def analyze_comms_with_stats(
         if (
             cal_match is not None
             and not is_updated_invite
+            and matched_watch is None
             and cal_match.response_status in {"accepted", "declined"}
         ):
             # Already accepted (or explicitly declined) in calendar and NOT an updated invite -> zero duplicate noise!
@@ -529,20 +644,31 @@ def analyze_comms_with_stats(
             action = "Ask your assistant to summarize, draft a reply, or set a follow-up reminder."
 
         acct_tag = f"[{acct}] " if (multi_account and acct) else ""
-        prefix = "VIP Mail" if is_vip else "Important Mail"
         backend_label = f"{mail.source_backend}/{acct}" if (multi_account and acct) else mail.source_backend
-        vip_note = " (VIP sender)" if is_vip else ""
+        if matched_watch is not None:
+            prefix = "Watch Match"
+            watch_desc = str(matched_watch.get("label") or matched_watch.get("pattern") or "").strip()[:60]
+            reason_line = (
+                f"Unread email from {_short_sender(mail.sender)} — matches your watch item "
+                f"\"{watch_desc}\" (via {backend_label}, left unread)."
+            )
+            prio = "high"
+        else:
+            prefix = "VIP Mail" if is_vip else "Important Mail"
+            vip_note = " (VIP sender)" if is_vip else ""
+            reason_line = f"Unread email from {_short_sender(mail.sender)}{vip_note} (via {backend_label}, left unread)."
+            prio = "high" if is_vip else "normal"
         fp_core = _mail_fp_core(mail, multi_account=multi_account)
         src_key = f"{acct or 'default'}:{mail.msg_id}" if mail.msg_id else ""
         findings.append(CommsFinding(
             fingerprint=_sha(fp_core),
             source="mail",
             title=f"{acct_tag}{prefix}: {mail.subject[:95] or '(No Subject)'}",
-            reason=f"Unread email from {_short_sender(mail.sender)}{vip_note} (via {backend_label}, left unread).",
+            reason=reason_line,
             suggested_action=action,
             match_text=f"unread mail {mail.sender} {mail.subject}",
             source_key=src_key,
-            priority="high" if is_vip else "normal",
+            priority=prio,
         ))
 
     return findings, AnalyzeStats(
@@ -550,7 +676,9 @@ def analyze_comms_with_stats(
         filtered_bulk=f_bulk,
         filtered_no_signal=f_no_signal,
         filtered_accepted_invite=f_accepted_inv,
+        filtered_otp=f_otp,
         ambiguous_human_mails=tuple(ambiguous_human),
+        matched_watch_ids=tuple(matched_watch_ids),
     )
 
 
