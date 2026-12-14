@@ -35,13 +35,15 @@ from .llm_triage import (
 )
 from .store import CommsStore, resolve_default_data_dir
 from .tools import (
+    COMMS_GUIDANCE_SECTION_ID,
     COMMS_RULES_SCHEMA,
     COMMS_RULES_TOOL_NAME,
     COMMS_TOOLSET_NAME,
+    build_comms_prompt_section,
     build_comms_rules_handler,
 )
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 
 def _start_periodic_poller(
@@ -222,6 +224,20 @@ def register(ctx: Any) -> None:
             schema=COMMS_RULES_SCHEMA,
             handler=build_comms_rules_handler(controller),
             description=COMMS_RULES_SCHEMA["description"],
+        )
+
+    if hasattr(ctx, "register_system_prompt_section"):
+        def _render_prompt_section(session_info: Any = None) -> str:
+            try:
+                return build_comms_prompt_section(session_info, _get_config())
+            except Exception:
+                return ""
+
+        ctx.register_system_prompt_section(
+            COMMS_GUIDANCE_SECTION_ID,
+            _render_prompt_section,
+            position="after_memory",
+            max_chars=1200,
         )
 
     ctx.register_command(

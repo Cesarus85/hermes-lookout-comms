@@ -16,24 +16,93 @@ Hard safety boundary:
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from .commands import CommsController
+from .config import CommsConfig
 
 COMMS_RULES_TOOL_NAME = "comms_rules"
 COMMS_TOOLSET_NAME = "lookout_comms"
+COMMS_GUIDANCE_SECTION_ID = "hermes-lookout-comms.tool-routing"
+
+_NON_INTERACTIVE_PLATFORMS = frozenset({
+    "cron",
+    "webhook",
+    "msgraph_webhook",
+    "kanban",
+    "headless",
+    "oneshot",
+    "batch",
+})
+
+COMMS_GUIDANCE_TEXT = (
+    "Mail & Calendar Alerts (hermes-lookout-comms is active):\n"
+    "- Background read-only IMAP and Calendar monitoring is already running. Whenever the user "
+    "asks to be notified about incoming emails from a sender, domain, or topic (e.g. 'tell me "
+    "when a mail from Amazon arrives', 'watch for contract from Dana'), or wants to manage "
+    "VIP/ignored senders, AI header triage, contact warmup, or calendars, ALWAYS use the "
+    "`comms_rules` tool first (if not directly listed, call `tool_describe(\"comms_rules\")` "
+    "and invoke it via `tool_call`).\n"
+    "- Use `comms_rules(action=\"watch_add\", value=\"<concise sender or keywords>\")` (e.g. "
+    "`value=\"Amazon\"` or `value=\"Dana contract\"`, never a full sentence) for temporary "
+    "email alerts, `vip_add`/`ignore_add` for permanent sender rules, and "
+    "`watch_list`/`watch_remove` to inspect or clear watches.\n"
+    "- NEVER write custom `himalaya`/IMAP watcher scripts, shell pollers, or `cronjob_manage` "
+    "jobs to watch for incoming emails; `comms_rules` handles this natively with zero tokens."
+)
+
+COMMS_CALENDAR_ONLY_GUIDANCE_TEXT = (
+    "Calendar Monitoring (hermes-lookout-comms is active):\n"
+    "- Background read-only calendar monitoring is already running. Whenever the user asks "
+    "to inspect or discover monitored calendars, use `comms_rules` (if not directly listed, "
+    "call `tool_describe(\"comms_rules\")` and invoke it via `tool_call`) with "
+    "`action=\"calendar_list\"` or `action=\"calendar_discover\"`."
+)
+
+
+def build_comms_prompt_section(
+    session_info: Optional[Mapping[str, Any]],
+    cfg: CommsConfig,
+) -> str:
+    """Return bounded tool-routing guidance for interactive chat sessions when active.
+
+    Returns ``""`` in ``off`` or ``shadow`` mode (preserving 0-token shadow residue),
+    when both mail and calendar monitoring are disabled, or for non-interactive/child
+    sessions (cron, webhook, batch, delegated subagents).
+    """
+    if not cfg.is_active:
+        return ""
+    if not cfg.mail.enabled and not cfg.calendar.enabled:
+        return ""
+
+    info = session_info if isinstance(session_info, Mapping) else {}
+    if info.get("parent_session_id"):
+        return ""
+
+    platform = str(info.get("platform") or "").strip().lower()
+    if platform in _NON_INTERACTIVE_PLATFORMS:
+        return ""
+
+    session_id = str(info.get("session_id") or "").strip().lower()
+    if session_id.startswith("cron_") or session_id.startswith("cron:"):
+        return ""
+
+    if cfg.mail.enabled:
+        return COMMS_GUIDANCE_TEXT
+    return COMMS_CALENDAR_ONLY_GUIDANCE_TEXT
+
 
 COMMS_RULES_SCHEMA: dict[str, Any] = {
     "name": COMMS_RULES_TOOL_NAME,
     "description": (
         "Inspect or manage Hermes Lookout Mail & Calendar sender rules (VIP/ignore), "
-        "0-token mail watch items ('tell me when Dana's contract arrives'), "
+        "0-token incoming email alert watch items ('tell me when a mail from Amazon or Dana's contract arrives'), "
         "toggle optional Stage 2 batched AI header triage (From + Subject only, privacy-gated, cached, default off), "
         "discover readable Google Calendars, or suggest VIP candidates via strictly read-only "
         "contact warmup when the user asks in natural language (for example: 'treat @school.example "
         "as VIP', 'let me know when the signed contract from Dana arrives', 'turn on AI mail header triage', "
         "'ignore newsletters from offers@shop.example', 'discover my calendars', or 'suggest VIP contacts from my inbox'). "
-        "Strictly read-only on mail and calendar."
+        "Preferred over custom himalaya/IMAP scripts or cron jobs for email alerts. Strictly read-only on mail and calendar."
     ),
     "parameters": {
         "type": "object",

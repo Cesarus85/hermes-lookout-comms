@@ -118,7 +118,7 @@ auxiliary:
 ## Read-Only Warmup, Natural-Language Tool & Auto-Resolve
 
 - **Read-Only 0-Token Contact Warmup (`/comms warmup`):** Inspects only recent `From` + `Date` envelope headers (never fetches bodies, never sets `\Seen`, never auto-adds anything) and suggests recurring human correspondents (≥ 2 emails) as VIP candidates.
-- **Natural-Language Agent Tool (`comms_rules`):** Just talk to your agent — *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"turn on AI mail header triage"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*.
+- **Natural-Language Agent Tool (`comms_rules` + active tool-routing prompt hint):** Just talk to your agent — *"let me know when an email from Amazon or Dana's contract arrives"*, *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"turn on AI mail header triage"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*. When `mode: active`, a compact system-prompt routing hint ensures the agent invokes `comms_rules` (even behind Hermes progressive tool search) instead of writing custom IMAP/himalaya watcher scripts or cron jobs.
 - **Automatic Auto-Resolve (`hermes-lookout-comms:resolve`):** As soon as a notified email (Stage 1 or Stage 2) is read/archived or a notified calendar event ends, `hermes-lookout-comms` signals `hermes-lookout` to automatically close (`resolved`) the matching inbox item — fail-safe: mail auto-resolve runs only after an error-free scan and guards against `max_messages` truncation.
 
 ### Acting on an Alert (Creating Calendar Events, Tasks, or Replies)
