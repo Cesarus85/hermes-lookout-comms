@@ -31,7 +31,7 @@ class MailConfig:
     max_messages: int = 25
     realtime_idle: bool = False     # RFC 2177 IMAP IDLE (EXAMINE readonly=True)
     llm_triage: bool = False        # Optional Stage 2 AI header triage (From + Subject only; default OFF = 0 tokens)
-    max_llm_triage_per_scan: int = 5  # Per-scan cap on uncached Stage 2 LLM calls (1..20)
+    max_llm_triage_per_scan: int = 5  # Per-scan cap on BOTH uncached candidates AND total Stage 2 provider calls (1..20)
     triage_privacy_gate: bool = True  # Skip sensitive headers (banking/PIN/password/medical) before Stage 2 LLM triage
     vip_senders: Tuple[str, ...] = ()
     ignore_senders: Tuple[str, ...] = ()
@@ -109,63 +109,96 @@ def resolve_profile_home() -> Optional[Path]:
         return Path(raw).expanduser() if raw else None
 
 
+class ProfileScopeError(RuntimeError):
+    """Raised when profile-scoped Hermes secret/home setup fails closed (H10)."""
+
+
+def _norm_home_path(p: Optional[Path]) -> str:
+    if p is None:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(str(p.expanduser())))
+    except Exception:
+        return str(p.expanduser())
+
+
+_CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+@)", re.IGNORECASE)
+_CRED_AUTH_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
+_CRED_KV_RE = re.compile(
+    r"\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"LOOKOUT_IMAP_PASSWORD(?:_[A-Z0-9_]+)?|PROACTIVE_IMAP_PASSWORD(?:_[A-Z0-9_]+)?)\s*([=:])\s*([^\s,;'\"]+)",
+    re.IGNORECASE,
+)
+_CRED_IMAP_LOGIN_RE = re.compile(r"\bLOGIN\s+\S+\s+\S+", re.IGNORECASE)
+
+
+def sanitize_error_message(
+    exc: Any,
+    *,
+    secrets: Tuple[str, ...] = (),
+    max_len: int = 140,
+) -> str:
+    """Strip credentials, tokens, URL userinfo, and control chars from error text (R17)."""
+    raw = str(exc or "")
+    if not raw:
+        return ""
+    out = " ".join(raw.replace("\r", " ").replace("\n", " ").replace("\t", " ").split())
+    for sec in secrets:
+        s = str(sec or "").strip()
+        if s and len(s) >= 2:
+            out = out.replace(s, "[redacted]")
+    out = _CRED_URL_RE.sub(r"\1[redacted]@", out)
+    out = _CRED_AUTH_RE.sub(r"\1 [redacted]", out)
+    out = _CRED_KV_RE.sub(r"\1\2[redacted]", out)
+    out = _CRED_IMAP_LOGIN_RE.sub("LOGIN [redacted]", out)
+    return out[:max(16, int(max_len))]
+
+
 def run_in_profile_secret_scope(
     fn: Callable[[], Any],
     *,
     profile_home: Optional[Path] = None,
+    require_secret_scope: bool = True,
 ) -> Any:
     """Run *fn* inside this profile's Hermes home and secret scope when executing in a
     background thread or unscoped callback under ``gateway.multiplex_profiles: true``.
 
-    Uses strictly Hermes's official public ``agent.secret_scope`` and ``hermes_constants``
-    APIs — never reads ``.env`` files directly and never mutates ``os.environ``.
+    Fails closed (raises :class:`ProfileScopeError` and restores any partial override) if
+    ``agent.secret_scope`` is missing (when ``require_secret_scope=True`` or on a profile
+    mismatch) or scope setup fails — never runs credential-dependent work outside the
+    intended profile and never leaks raw vault/secret-loader exception details (H10/R16/R17).
     """
     home = profile_home if profile_home is not None else resolve_profile_home()
     cur_home = resolve_profile_home()
-    home_mismatch = bool(
-        home is not None
-        and cur_home is not None
-        and str(home.expanduser()) != str(cur_home.expanduser())
-    )
+    home_norm = _norm_home_path(home)
+    cur_norm = _norm_home_path(cur_home)
+    home_mismatch = bool(home is not None and cur_home is not None and home_norm != cur_norm)
+
+    hc_mod: Any = None
+    try:
+        import hermes_constants as _hc
+        hc_mod = _hc
+    except ImportError:
+        hc_mod = None
+
+    ss_mod: Any = None
+    try:
+        import agent.secret_scope as _ss
+        ss_mod = _ss
+    except ImportError:
+        ss_mod = None
+
+    if ss_mod is None and (require_secret_scope or home_mismatch):
+        raise ProfileScopeError(
+            "Hermes agent.secret_scope is unavailable; refusing unscoped execution."
+        )
 
     home_tok = None
     reset_home_fn: Optional[Callable[[Any], None]] = None
-    if home is not None and (home_mismatch or profile_home is not None):
-        try:
-            from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-            if home_mismatch:
-                home_tok = set_hermes_home_override(home)
-                reset_home_fn = reset_hermes_home_override
-        except Exception:
-            home_tok = None
-
     sec_tok = None
     reset_sec_fn: Optional[Callable[[Any], None]] = None
-    try:
-        from agent.secret_scope import (
-            build_profile_secret_scope,
-            current_secret_scope,
-            is_multiplex_active,
-            reset_secret_scope,
-            set_secret_scope,
-        )
-        if is_multiplex_active() and home is not None and (current_secret_scope() is None or home_mismatch):
-            if home_tok is None:
-                try:
-                    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-                    home_tok = set_hermes_home_override(home)
-                    reset_home_fn = reset_hermes_home_override
-                except Exception:
-                    home_tok = None
-            secrets = build_profile_secret_scope(home)
-            sec_tok = set_secret_scope(secrets, profile_home=str(home))
-            reset_sec_fn = reset_secret_scope
-    except Exception:
-        sec_tok = None
 
-    try:
-        return fn()
-    finally:
+    def _restore_tokens() -> None:
         if sec_tok is not None and reset_sec_fn is not None:
             try:
                 reset_sec_fn(sec_tok)
@@ -177,13 +210,60 @@ def run_in_profile_secret_scope(
             except Exception:
                 pass
 
+    try:
+        if home_mismatch:
+            if hc_mod is None:
+                raise ProfileScopeError("hermes_constants is unavailable on profile mismatch.")
+            set_h = getattr(hc_mod, "set_hermes_home_override", None)
+            reset_h = getattr(hc_mod, "reset_hermes_home_override", None)
+            if not callable(set_h) or not callable(reset_h):
+                raise ProfileScopeError("hermes_constants home override helpers are unavailable on profile mismatch.")
+            home_tok = set_h(home)
+            reset_home_fn = reset_h
+
+        if ss_mod is not None:
+            is_mux = bool(ss_mod.is_multiplex_active())
+            if is_mux:
+                if home is None:
+                    raise ProfileScopeError("Cannot bind multiplex secret scope without a target profile_home.")
+                cur_scope = ss_mod.current_secret_scope()
+                scope_home_fn = getattr(ss_mod, "current_secret_scope_home", None)
+                scope_home_mismatch = False
+                if callable(scope_home_fn):
+                    bound_home = scope_home_fn()
+                    if bound_home is not None and _norm_home_path(Path(bound_home)) != home_norm:
+                        scope_home_mismatch = True
+                if cur_scope is None or home_mismatch or scope_home_mismatch:
+                    if home_tok is None and hc_mod is not None:
+                        set_h = getattr(hc_mod, "set_hermes_home_override", None)
+                        reset_h = getattr(hc_mod, "reset_hermes_home_override", None)
+                        if callable(set_h) and callable(reset_h):
+                            home_tok = set_h(home)
+                            reset_home_fn = reset_h
+                    secrets = ss_mod.build_profile_secret_scope(home)
+                    sec_tok = ss_mod.set_secret_scope(secrets, profile_home=str(home))
+                    reset_sec_fn = ss_mod.reset_secret_scope
+    except ProfileScopeError:
+        _restore_tokens()
+        raise
+    except Exception as exc:
+        _restore_tokens()
+        # R17: Never echo raw exception text from secret-scope loaders (may contain credentials).
+        raise ProfileScopeError(f"Failed to enter profile secret scope ({type(exc).__name__}).") from None
+
+    try:
+        return fn()
+    finally:
+        _restore_tokens()
+
 
 def get_profile_secret(name: str, *, environ: Optional[Mapping[str, str]] = None) -> str:
     """Resolve one secret via Hermes's profile-scoped ``agent.secret_scope.get_secret``.
 
     When an explicit *environ* mapping is passed (e.g. in unit tests), reads solely from
-    that mapping. At runtime inside Hermes, delegates to ``agent.secret_scope.get_secret``
-    so multi-profile gateway multiplexing stays strictly isolated.
+    that mapping. Otherwise delegates strictly to ``agent.secret_scope.get_secret`` and
+    fails closed (returns ``""``) if unavailable — never falling back to process-global
+    ``os.environ`` (H10).
     """
     key = str(name or "").strip()
     if not key:
@@ -194,8 +274,6 @@ def get_profile_secret(name: str, *, environ: Optional[Mapping[str, str]] = None
         from agent.secret_scope import get_secret
         val = get_secret(key, "")
         return str(val or "").strip()
-    except ImportError:
-        return str(os.environ.get(key) or "").strip()
     except Exception:
         return ""
 

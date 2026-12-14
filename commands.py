@@ -8,6 +8,7 @@ from datetime import datetime
 import hashlib
 import threading
 from typing import Any, Callable, Optional
+import uuid
 
 from .analyzer import CommsFinding, analyze_comms_with_stats, suggest_vip_candidates
 from .calendar_reader import list_google_calendars, read_upcoming_events
@@ -17,16 +18,19 @@ from .config import (
     resolve_env_value,
     resolve_imap_account_secrets,
     run_in_profile_secret_scope,
+    sanitize_error_message,
 )
 from .imap_idle import IdleWatcherSnapshot
 from .llm_triage import run_stage2_llm_triage
 from .mail_reader import (
+    MailAccountSnapshot,
     find_binary,
     read_recent_headers_for_warmup,
     read_unread_mail,
     read_unread_mail_detailed,
+    read_unread_mail_snapshot,
 )
-from .store import CommsStore, format_timestamp
+from .store import CommsStore, StoreClosedError, format_timestamp
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,9 @@ class CommsController:
         llm_triage_batch_caller: Optional[Callable[[Any], Any]] = None,
         has_llm_provider: Optional[Callable[[], bool]] = None,
         scope_runner: Optional[Callable[[Callable[[], Any]], Any]] = None,
+        cred_scope_runner: Optional[Callable[[Callable[[], Any]], Any]] = None,
+        stop_background: Optional[Callable[[], None]] = None,
+        ack_required: bool = False,
     ) -> None:
         self._store = store
         self._get_config = get_config
@@ -141,32 +148,134 @@ class CommsController:
         self._llm_triage_caller = llm_triage_caller
         self._llm_triage_batch_caller = llm_triage_batch_caller
         self._has_llm_provider = has_llm_provider or (lambda: llm_triage_caller is not None)
-        self._scope_runner = scope_runner or run_in_profile_secret_scope
+        self._scope_runner = scope_runner
+        self._cred_scope_runner = cred_scope_runner
+        self._stop_background = stop_background
+        self._ack_required = bool(ack_required)
         self._scan_lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._ack_lock = threading.Lock()
+        self._deferred_finding_fps: set[str] = set()
+        self._deferred_resolve_fps: set[str] = set()
 
-    def _in_scope(self, fn: Callable[[], Any]) -> Any:
-        return self._scope_runner(fn)
+    @property
+    def is_stopped(self) -> bool:
+        return self._stopped.is_set() or self._store.is_shutdown
+
+    def shutdown(self) -> None:
+        """Mark controller shut down so blocked scans outliving unload perform no late writes/emits (H11)."""
+        self._stopped.set()
+
+    def handle_core_ack(self, payload: Any) -> None:
+        """Handle asynchronous ``hermes-lookout:ack`` events (positive, terminal, or negative) (R01/R07)."""
+        if self.is_stopped or not isinstance(payload, dict):
+            return
+        kind = str(payload.get("kind") or "").strip().lower()
+        status = str(payload.get("status") or "").strip().lower()
+        delivery_id = str(payload.get("delivery_id") or "").strip()
+        if not kind or not status:
+            return
+        now_ts = int(self._now_provider().timestamp())
+        try:
+            if kind == "finding":
+                fp = str(payload.get("fingerprint") or "").strip()
+                if fp:
+                    outcome = self._store.apply_finding_ack(
+                        fp,
+                        status=status,
+                        delivery_id=delivery_id,
+                        now_ts=now_ts,
+                    )
+                    if outcome == "pending":
+                        with self._ack_lock:
+                            self._deferred_finding_fps.add(fp)
+            elif kind == "resolve":
+                fps = [str(x).strip() for x in (payload.get("fingerprints") or ()) if str(x or "").strip()]
+                if fps:
+                    updated = self._store.apply_resolve_ack(
+                        fps,
+                        status=status,
+                        delivery_id=delivery_id,
+                        now_ts=now_ts,
+                    )
+                    if updated > 0 and status in {"deferred_off", "error", "stopped"}:
+                        with self._ack_lock:
+                            self._deferred_resolve_fps.update(fps)
+        except StoreClosedError:
+            return
+        except Exception:
+            return
+
+    def _in_scope(self, fn: Callable[[], Any], *, require_secret_scope: bool = False) -> Any:
+        if require_secret_scope:
+            if self._cred_scope_runner is not None:
+                return self._cred_scope_runner(fn)
+            if self._scope_runner is not None:
+                return self._scope_runner(fn)
+            return run_in_profile_secret_scope(fn, require_secret_scope=True)
+        if self._scope_runner is not None:
+            return self._scope_runner(fn)
+        return run_in_profile_secret_scope(fn, require_secret_scope=False)
+
+    def _scan_requires_secret_scope(self, cfg: CommsConfig, *, for_warmup: bool = False) -> bool:
+        """Return True when live mail/calendar/warmup work depends on Hermes profile secrets (R16/A15)."""
+        if for_warmup:
+            return bool(
+                cfg.mail.enabled
+                and self._warmup_reader is read_recent_headers_for_warmup
+                and cfg.mail.backend in {"imap", "auto"}
+            )
+        mail_needs = bool(
+            cfg.mail.enabled
+            and self._mail_reader is read_unread_mail
+            and cfg.mail.backend in {"imap", "auto"}
+        )
+        cal_needs = bool(
+            cfg.calendar.enabled
+            and self._calendar_reader is read_upcoming_events
+            and cfg.calendar.backend in {"ics", "auto"}
+            and not cfg.calendar.ics_paths
+        )
+        return mail_needs or cal_needs
 
     def run_idle_tick(self, _run: Any = None) -> Optional[str]:
+        if self.is_stopped:
+            return None
+        cfg = self._get_config()
+        if cfg.is_off:
+            return None
+        need_sec = self._scan_requires_secret_scope(cfg)
+
         def _tick() -> Optional[str]:
-            cfg = self._get_config()
-            if cfg.is_off:
+            if self.is_stopped:
+                return None
+            live_cfg = self._get_config()
+            if live_cfg.is_off:
                 return None
             res = self._run_scan_scoped(force=False)
             if not res.new_findings:
                 return f"0 new findings (mail={res.mail_backend}, cal={res.calendar_backend})"
             return f"{len(res.new_findings)} new finding(s), emitted={res.emitted_count}"
 
-        return self._in_scope(_tick)
+        return self._in_scope(_tick, require_secret_scope=need_sec)
 
     def run_scan(self, *, force: bool = False) -> CommsScanResult:
-        return self._in_scope(lambda: self._run_scan_scoped(force=force))
+        if self.is_stopped:
+            return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
+        cfg = self._get_config()
+        need_sec = self._scan_requires_secret_scope(cfg)
+        return self._in_scope(lambda: self._run_scan_scoped(force=force), require_secret_scope=need_sec)
 
     def _run_scan_scoped(self, *, force: bool = False) -> CommsScanResult:
         with self._scan_lock:
-            return self._run_scan_locked(force=force)
+            try:
+                return self._run_scan_locked(force=force)
+            except StoreClosedError:
+                return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
 
     def _run_scan_locked(self, *, force: bool = False) -> CommsScanResult:
+        if self.is_stopped:
+            return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
         cfg = self._get_config()
         if cfg.is_off and not force:
             return CommsScanResult("off", 0, "off", 0, (), 0, 0, ())
@@ -176,29 +285,55 @@ class CommsController:
         errors: list[str] = []
 
         truncated_accounts: set[str] = set()
+        account_coverage: dict[str, MailAccountSnapshot] = {}
         if self._mail_reader is read_unread_mail:
-            mails, mail_backend, mail_err, truncated_accounts = read_unread_mail_detailed(
+            mails, mail_backend, mail_err, truncated_accounts, account_coverage = read_unread_mail_snapshot(
                 cfg.mail,
                 now_dt=now_dt,
             )
         else:
             raw_mail_res = self._mail_reader(cfg.mail, now_dt=now_dt)
-            if isinstance(raw_mail_res, tuple) and len(raw_mail_res) == 4:
+            if isinstance(raw_mail_res, tuple) and len(raw_mail_res) == 5:
+                mails, mail_backend, mail_err, raw_trunc, raw_cov = raw_mail_res
+                truncated_accounts = set(raw_trunc or ())
+                account_coverage = dict(raw_cov or {})
+            elif isinstance(raw_mail_res, tuple) and len(raw_mail_res) == 4:
                 mails, mail_backend, mail_err, raw_trunc = raw_mail_res
                 truncated_accounts = set(raw_trunc or ())
             else:
                 mails, mail_backend, mail_err = raw_mail_res
+            # Build conservative per-account provenance snapshot for custom/mock readers.
+            if cfg.mail.enabled and not account_coverage:
+                folder = cfg.mail.folder or "INBOX"
+                for acct in cfg.mail.effective_accounts():
+                    label = acct.strip() or "default"
+                    acct_complete = (mail_err is None) and (label not in truncated_accounts)
+                    account_coverage[label] = MailAccountSnapshot(
+                        account_label=label,
+                        backend=mail_backend,
+                        folder=folder,
+                        complete=acct_complete,
+                        authoritative_unseen_ids=None,
+                    )
+        if self.is_stopped:
+            return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
         if mail_err:
+            mail_err = sanitize_error_message(mail_err, max_len=220)
             errors.append(f"Mail: {mail_err}")
 
         events, cal_backend, cal_err = self._calendar_reader(cfg.calendar, now_dt=now_dt)
+        if self.is_stopped:
+            return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
         if cal_err:
+            cal_err = sanitize_error_message(cal_err, max_len=220)
             errors.append(f"Calendar: {cal_err}")
 
         accounts = cfg.mail.effective_accounts()
         multi_account = len(accounts) > 1
         try:
             self._store.prune_expired_watch_items(now_ts=now_ts)
+        except StoreClosedError:
+            return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
         except Exception:
             pass
         active_watches = self._store.list_watch_items(include_expired=False, now_ts=now_ts)
@@ -212,15 +347,20 @@ class CommsController:
             multi_account=multi_account,
             now_dt=now_dt,
         )
-        for wid in analyze_stats.matched_watch_ids:
+        if self.is_stopped:
+            return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
+        for wid, mfp in analyze_stats.matched_watch_hits:
             try:
-                self._store.record_watch_match(wid, now_ts=now_ts)
+                self._store.record_watch_match(wid, message_fp=mfp, now_ts=now_ts)
+            except StoreClosedError:
+                return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
             except Exception:
                 pass
 
         triage_calls = 0
         triage_succeeded = 0
         triage_provider_errors = 0
+        triage_parse_errors = 0
         triage_cache_hits = 0
         triage_promoted = 0
         triage_skipped_cap = 0
@@ -237,10 +377,14 @@ class CommsController:
                     privacy_gate=cfg.mail.triage_privacy_gate,
                     multi_account=multi_account,
                     now_ts=now_ts,
+                    is_cancelled=lambda: self.is_stopped,
                 )
+                if self.is_stopped:
+                    return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
                 triage_calls = triage_res.llm_calls
                 triage_succeeded = triage_res.succeeded_calls
                 triage_provider_errors = triage_res.provider_errors
+                triage_parse_errors = triage_res.parse_errors
                 triage_cache_hits = triage_res.cache_hits
                 triage_promoted = len(triage_res.findings)
                 triage_skipped_cap = triage_res.skipped_cap
@@ -260,12 +404,45 @@ class CommsController:
         new_items: list[CommsFinding] = []
         emitted_count = 0
         skipped_dups = 0
+        new_budget = 0
+        retry_candidates: list[tuple[int, int, str, CommsFinding]] = []
+        should_emit = cfg.is_active and self._emit_finding is not None
 
+        def _dispatch_finding_row(row_id_val: int, emit_fp: str, finding_obj: CommsFinding) -> bool:
+            """Persistent, ACK-aware finding emit helper shared across mail/calendar/health (R01/R07)."""
+            if not should_emit or self._emit_finding is None or self.is_stopped:
+                return False
+            did = uuid.uuid4().hex[:16]
+            if not self._store.begin_finding_delivery(row_id_val, delivery_id=did, now_ts=now_ts):
+                return False
+            payload = finding_obj.to_event_payload()
+            payload["fingerprint"] = emit_fp
+            payload["delivery_id"] = did
+            with self._ack_lock:
+                self._deferred_finding_fps.discard(emit_fp)
+            try:
+                delivered = _emission_delivered(self._emit_finding(payload))
+            except Exception:
+                self._store.revert_finding_delivery_to_pending(row_id_val, delivery_id=did)
+                return False
+            with self._ack_lock:
+                was_deferred = emit_fp in self._deferred_finding_fps
+                self._deferred_finding_fps.discard(emit_fp)
+            if not delivered or was_deferred:
+                self._store.revert_finding_delivery_to_pending(row_id_val, delivery_id=did)
+                return False
+            # A01: Persistently record that Core was notified (monotonic — survives later failed retries).
+            self._store.mark_finding_dispatched(row_id_val, delivery_id=did)
+            if not self._ack_required:
+                self._store.mark_emitted(row_id_val, now_ts=now_ts)
+            return True
+
+        # Phase 1: Always ingest & deliver brand-new findings first so pending retries can NEVER starve
+        # new urgent findings (R14).
         for f in findings:
-            if len(new_items) >= cfg.max_findings_per_scan:
-                break
-            should_emit = cfg.is_active and self._emit_finding is not None
-            row_id = self._store.record_if_new(
+            if self.is_stopped:
+                return CommsScanResult("stopped", 0, "stopped", 0, (), 0, 0, ())
+            row_id, is_new, existing_row = self._store.upsert_for_delivery(
                 fingerprint=f.fingerprint,
                 source=f.source,
                 title=f.title,
@@ -275,32 +452,74 @@ class CommsController:
                 source_key=f.source_key,
                 expires_at=f.expires_at,
                 now_ts=now_ts,
+                delivery_state="pending" if cfg.is_active else "recorded",
+                message_ts=f.message_ts,
+                source_backend=f.source_backend,
+                source_account=f.source_account,
+                source_folder=f.source_folder,
+                source_event_id=f.source_event_id,
+                sensitive=f.sensitive,
+                legacy_fingerprints=f.legacy_fingerprints,
+                insert_if_missing=(new_budget < cfg.max_findings_per_scan),
             )
             if row_id is None:
-                skipped_dups += 1
+                continue
+
+            if not is_new:
+                assert existing_row is not None
+                dstate = str(existing_row.get("delivery_state") or "")
+                already_acked = (
+                    dstate in {"acked", "terminal_declined"}
+                    or (bool(int(existing_row.get("emitted") or 0)) and dstate != "in_flight")
+                )
+                already_resolved = existing_row.get("resolved_at") is not None
+                if already_acked or already_resolved or not should_emit:
+                    skipped_dups += 1
+                    continue
+                if f.expires_at is not None and int(f.expires_at) <= now_ts:
+                    skipped_dups += 1
+                    continue
+                next_retry = int(existing_row.get("next_retry_at") or 0)
+                is_due = (next_retry <= now_ts) or (force and not self._ack_required and dstate in {"recorded", "pending"})
+                if not is_due:
+                    skipped_dups += 1
+                    continue
+                emit_fp = str(existing_row.get("fingerprint") or f.fingerprint)
+                retry_candidates.append((next_retry, row_id, emit_fp, f))
+                continue
+
+            if new_budget >= cfg.max_findings_per_scan:
+                # Recorded locally as pending; eligible for delivery on the next scan without loss.
                 continue
             new_items.append(f)
-            if should_emit and self._emit_finding is not None:
-                try:
-                    delivered = self._emit_finding(f.to_event_payload())
-                    if _emission_delivered(delivered):
-                        self._store.mark_emitted(row_id)
-                        emitted_count += 1
-                except Exception:
-                    pass
+            new_budget += 1
+            if _dispatch_finding_row(row_id, f.fingerprint, f):
+                emitted_count += 1
+
+        # Phase 2: Bounded retry pass for due pending / unacknowledged in_flight findings (R01/R14).
+        if retry_candidates and should_emit and not self.is_stopped:
+            retry_candidates.sort(key=lambda item: (item[0], item[1]))
+            retried = 0
+            for _next_r, row_id, emit_fp, f in retry_candidates:
+                if self.is_stopped or retried >= cfg.max_findings_per_scan:
+                    break
+                retried += 1
+                if _dispatch_finding_row(row_id, emit_fp, f):
+                    emitted_count += 1
 
         resolved_count = 0
-        if cfg.is_active:
-            resolved_count = self._auto_resolve_completed(
+        if cfg.is_active and not self.is_stopped:
+            self._auto_resolve_completed(
                 cfg=cfg,
                 mails=mails,
                 mail_err=mail_err,
                 truncated_accounts=truncated_accounts,
+                account_coverage=account_coverage,
                 now_ts=now_ts,
             )
 
-        # ── Per-source degraded health tracking & auto-heal (v1.1) ────────
-        health_new, health_emitted, health_resolved, degraded_sources = self._update_source_health(
+        # ── Per-source degraded health tracking & auto-heal (v1.1 / R07) ──
+        health_new, health_emitted, degraded_sources = self._update_source_health(
             cfg=cfg,
             mail_backend=mail_backend,
             mail_err=mail_err,
@@ -310,12 +529,16 @@ class CommsController:
             triage_calls=triage_calls,
             triage_succeeded=triage_succeeded,
             triage_provider_errors=triage_provider_errors,
+            triage_parse_errors=triage_parse_errors,
             triage_errors=triage_errors,
+            force=force,
             now_ts=now_ts,
         )
         new_items.extend(health_new)
         emitted_count += health_emitted
-        resolved_count += health_resolved
+
+        if cfg.is_active and not self.is_stopped:
+            resolved_count = self._flush_pending_resolves(now_ts=now_ts, force=force)
 
         return CommsScanResult(
             mail_backend=mail_backend,
@@ -336,6 +559,58 @@ class CommsController:
             degraded_sources=tuple(degraded_sources),
         )
 
+    def _flush_pending_resolves(self, *, now_ts: int, force: bool = False) -> int:
+        """Flush durably queued resolve events with ACK-aware state transitions and backoff (H07/R01/R14)."""
+        if self.is_stopped:
+            return 0
+        pending = self._store.list_pending_resolves(
+            now_ts=now_ts,
+            include_not_due=(force and not self._ack_required),
+        )
+        if not pending:
+            return 0
+        if self._emit_resolve is None:
+            fps_all = [str(r["fingerprint"]) for r in pending]
+            self._store.complete_pending_resolves(fps_all)
+            return len(fps_all)
+        by_reason: dict[str, list[str]] = {}
+        for row in pending:
+            # Skip in_flight entries that are not yet due (prevents duplicate resolve bursts)
+            if str(row.get("state") or "") == "in_flight" and int(row.get("next_retry_at") or 0) > now_ts:
+                continue
+            rsn = str(row.get("reason") or "read_or_past")
+            by_reason.setdefault(rsn, []).append(str(row["fingerprint"]))
+        flushed = 0
+        for reason, fps in by_reason.items():
+            if self.is_stopped or not fps:
+                break
+            did = uuid.uuid4().hex[:16]
+            self._store.begin_pending_resolves_delivery(fps, delivery_id=did, now_ts=now_ts)
+            with self._ack_lock:
+                for fp in fps:
+                    self._deferred_resolve_fps.discard(fp)
+            try:
+                res = self._emit_resolve({"fingerprints": fps, "reason": reason, "delivery_id": did})
+            except Exception:
+                self._store.revert_pending_resolves_to_pending(fps, delivery_id=did)
+                continue
+            with self._ack_lock:
+                deferred_now = {fp for fp in fps if fp in self._deferred_resolve_fps}
+                for fp in deferred_now:
+                    self._deferred_resolve_fps.discard(fp)
+            if not _emission_delivered(res):
+                self._store.revert_pending_resolves_to_pending(fps, delivery_id=did)
+                continue
+            accepted = [fp for fp in fps if fp not in deferred_now]
+            requeued = [fp for fp in fps if fp in deferred_now]
+            if requeued:
+                self._store.revert_pending_resolves_to_pending(requeued, delivery_id=did)
+            if accepted:
+                if not self._ack_required:
+                    self._store.complete_pending_resolves(accepted)
+                flushed += len(accepted)
+        return flushed
+
     def _update_source_health(
         self,
         *,
@@ -348,10 +623,12 @@ class CommsController:
         triage_calls: int,
         triage_succeeded: int,
         triage_provider_errors: int,
+        triage_parse_errors: int,
         triage_errors: list[str],
+        force: bool = False,
         now_ts: int,
-    ) -> tuple[list[CommsFinding], int, int, list[str]]:
-        """Track consecutive per-source failures, alert once at threshold, auto-heal on recovery."""
+    ) -> tuple[list[CommsFinding], int, list[str]]:
+        """Track consecutive per-source failures, alert once at threshold, auto-heal on clean recovery (R07)."""
         threshold = int(cfg.degraded_alert_threshold)
         checks: list[tuple[str, str, Optional[str]]] = []
         if cfg.mail.enabled and mail_backend not in {"disabled", "none"}:
@@ -359,38 +636,33 @@ class CommsController:
         if cfg.calendar.enabled and cal_backend not in {"disabled", "none"}:
             checks.append(("calendar", cal_backend, cal_err))
         if cfg.mail.llm_triage and triage_attempted:
+            # M05: Partial parse failure must NOT clear degraded health; only a clean error-free live
+            # call recovers ai_triage. Cache-only / privacy-only scans leave health untouched.
             triage_failed = bool(
-                triage_errors
-                and (
-                    triage_provider_errors > 0
-                    or triage_calls == 0
-                    or triage_succeeded == 0
-                )
+                triage_provider_errors > 0
+                or triage_parse_errors > 0
+                or (triage_errors and (triage_calls == 0 or triage_succeeded == 0))
             )
             if triage_failed:
-                checks.append(("ai_triage", "llm", "; ".join(triage_errors)))
-            elif triage_succeeded > 0:
+                checks.append(("ai_triage", "llm", "; ".join(triage_errors) or "AI triage failed"))
+            elif triage_calls > 0 and triage_succeeded > 0 and not triage_errors:
                 checks.append(("ai_triage", "llm", None))
 
         alert_findings: list[CommsFinding] = []
         emitted = 0
-        resolved = 0
         degraded_labels: list[str] = []
 
         for source_name, backend, err in checks:
+            if self.is_stopped:
+                break
             if err is None:
-                prev_fp = self._store.record_source_ok(source_name, now_ts=now_ts)
-                if prev_fp:
-                    self._store.mark_resolved_by_fingerprints([prev_fp], now_ts=now_ts)
-                    if cfg.is_active and self._emit_resolve is not None:
-                        try:
-                            self._emit_resolve({
-                                "fingerprints": [prev_fp],
-                                "reason": f"source_recovered:{source_name}",
-                            })
-                        except Exception:
-                            pass
-                    resolved += 1
+                # R07: Always enqueue recovery resolve atomically if the previous alert was ever handed
+                # off to Core — even during shadow mode (actual emit waits until mode == active!).
+                self._store.record_source_ok(
+                    source_name,
+                    now_ts=now_ts,
+                    enqueue_resolve=True,
+                )
                 continue
 
             existing = self._store.get_source_health(source_name)
@@ -398,16 +670,17 @@ class CommsController:
             if _is_unconfigured_source_error(backend, err, ever_succeeded=ever_ok):
                 continue
 
-            row = self._store.record_source_failure(source_name, err, now_ts=now_ts)
+            safe_err = sanitize_error_message(err, max_len=160)
+            row = self._store.record_source_failure(source_name, safe_err, now_ts=now_ts)
             failures = int(row.get("consecutive_failures") or 0)
-            already_alerted = bool(str(row.get("alert_fingerprint") or "").strip())
+            existing_alert_fp = str(row.get("alert_fingerprint") or "").strip()
             if threshold > 0:
-                suffix = ", alerted" if already_alerted else ""
+                suffix = ", alerted" if existing_alert_fp else ""
                 degraded_labels.append(f"{source_name} ({failures}/{threshold}{suffix})")
             else:
                 degraded_labels.append(f"{source_name} ({failures}× failed)")
 
-            if threshold <= 0 or failures < threshold or already_alerted:
+            if threshold <= 0 or failures < threshold:
                 continue
 
             label, hint = _SOURCE_HEALTH_META.get(
@@ -416,10 +689,10 @@ class CommsController:
             )
             first_failed_at = int(row.get("first_failed_at") or now_ts)
             since_str = format_timestamp(first_failed_at)
-            fp = hashlib.sha256(
+            fp = existing_alert_fp or hashlib.sha256(
                 f"source_health:{source_name}:{first_failed_at}".encode("utf-8")
             ).hexdigest()[:32]
-            err_short = str(err).strip()[:160]
+            err_short = safe_err
             finding = CommsFinding(
                 fingerprint=fp,
                 source="source_health",
@@ -430,7 +703,9 @@ class CommsController:
                 priority="high",
                 source_key=f"health:{source_name}",
             )
-            row_id = self._store.record_if_new(
+            core_online = bool(self._has_proactive_core())
+            init_state = "pending" if (cfg.is_active and core_online) else ("standalone" if cfg.is_active else "recorded")
+            row_id, is_new, existing_f = self._store.upsert_for_delivery(
                 fingerprint=finding.fingerprint,
                 source=finding.source,
                 title=finding.title,
@@ -440,33 +715,72 @@ class CommsController:
                 source_key=finding.source_key,
                 expires_at=None,
                 now_ts=now_ts,
+                delivery_state=init_state,
             )
-            if row_id is not None:
+            if row_id is None:
+                continue
+            if is_new:
                 alert_findings.append(finding)
-            if cfg.is_active:
-                delivered = False
-                if self._emit_finding is not None:
-                    try:
-                        delivered = _emission_delivered(self._emit_finding(finding.to_event_payload()))
-                    except Exception:
-                        delivered = False
-                if delivered:
-                    if row_id is not None:
-                        self._store.mark_emitted(row_id)
-                    emitted += 1
-                    self._store.mark_source_alerted(source_name, alert_fingerprint=fp, now_ts=now_ts)
-                    degraded_labels[-1] = f"{source_name} ({failures}/{threshold}, alerted)"
-                elif not self._has_proactive_core():
-                    self._store.mark_source_alerted(source_name, alert_fingerprint=fp, now_ts=now_ts)
-                    degraded_labels[-1] = f"{source_name} ({failures}/{threshold}, alerted)"
-                else:
-                    # Delivery failed while lookout core is present -> allow clean retry next scan
-                    if row_id is not None:
-                        self._store.delete_finding(row_id)
-                    if alert_findings and alert_findings[-1].fingerprint == finding.fingerprint:
-                        alert_findings.pop()
+            if not existing_alert_fp:
+                self._store.mark_source_alerted(source_name, alert_fingerprint=fp, now_ts=now_ts)
+                degraded_labels[-1] = f"{source_name} ({failures}/{threshold}, alerted)"
 
-        return alert_findings, emitted, resolved, degraded_labels
+            if not cfg.is_active or self._emit_finding is None:
+                continue
+            if not core_online:
+                # A06: Keep standalone health alerts distinct from acked deliveries so enabling Core
+                # later while degradation persists immediately forwards the active alert!
+                self._store.mark_finding_standalone(row_id)
+                continue
+            if not is_new and existing_f is not None:
+                dstate = str(existing_f.get("delivery_state") or "")
+                already_acked = (
+                    dstate in {"acked", "terminal_declined"}
+                    or (bool(int(existing_f.get("emitted") or 0)) and dstate != "in_flight")
+                )
+                if already_acked or existing_f.get("resolved_at") is not None:
+                    continue
+                next_r = int(existing_f.get("next_retry_at") or 0)
+                if next_r > now_ts and dstate != "standalone" and not (
+                    force and not self._ack_required and dstate in {"recorded", "pending"}
+                ):
+                    continue
+            did = uuid.uuid4().hex[:16]
+            if not self._store.begin_finding_delivery(row_id, delivery_id=did, now_ts=now_ts):
+                continue
+            payload = finding.to_event_payload()
+            payload["delivery_id"] = did
+            with self._ack_lock:
+                self._deferred_finding_fps.discard(fp)
+            try:
+                delivered = _emission_delivered(self._emit_finding(payload))
+            except Exception:
+                delivered = False
+            with self._ack_lock:
+                was_deferred = fp in self._deferred_finding_fps
+                self._deferred_finding_fps.discard(fp)
+            if delivered and not was_deferred:
+                # A01: Mark monotonic ever_dispatched so later failed retries never break recovery resolve!
+                self._store.mark_finding_dispatched(row_id, delivery_id=did)
+                if not self._ack_required:
+                    self._store.mark_emitted(row_id, now_ts=now_ts)
+                emitted += 1
+            else:
+                self._store.revert_finding_delivery_to_pending(row_id, delivery_id=did)
+                if not self._has_proactive_core():
+                    self._store.mark_finding_standalone(row_id, delivery_id=did)
+
+        return alert_findings, emitted, degraded_labels
+
+    @staticmethod
+    def _folders_match(a: str, b: str) -> bool:
+        fa = str(a or "").strip()
+        fb = str(b or "").strip()
+        if not fa or not fb:
+            return False
+        if fa.upper() == "INBOX" and fb.upper() == "INBOX":
+            return True
+        return fa == fb
 
     def _auto_resolve_completed(
         self,
@@ -475,22 +789,21 @@ class CommsController:
         mails: list[Any],
         mail_err: Optional[str],
         truncated_accounts: set[str],
+        account_coverage: Mapping[str, MailAccountSnapshot],
         now_ts: int,
     ) -> int:
         """Auto-resolve findings whose mail was read or whose calendar event has ended.
 
-        Fail-safe: mail auto-resolve runs ONLY when the mail scan finished with zero errors,
-        guards against page-size overflow (``truncated_accounts`` / ``max_messages``), and
-        NEVER assumes an unread email was read solely because it aged past ``lookback_hours``.
+        Fail-safe (H04/H05/M11/M12):
+        - Keyset-paginates ALL unresolved rows so >200 old unresolvable rows never starve newer items.
+        - Requires per-account complete scan provenance (matching backend + folder, no truncation/error).
+        - Uses authoritative IMAP UNSEEN IDs when available, otherwise original message timestamp
+          (``message_ts``) inside the lookback window — never discovery age ``created_at``.
+        - Durably enqueues resolves in ``pending_resolves`` so transient bus failures never lose them.
         """
-        unresolved = self._store.list_unresolved_emitted_findings()
-        if not unresolved:
-            return 0
-
-        mail_scan_clean = cfg.mail.enabled and mail_err is None
         active_mail_keys: set[str] = set()
         acct_unread_counts: dict[str, int] = {}
-        if mail_scan_clean:
+        if cfg.mail.enabled:
             for m in mails:
                 if not getattr(m, "unread", False):
                     continue
@@ -500,52 +813,86 @@ class CommsController:
                 if mid:
                     active_mail_keys.add(f"{acct}:{mid}")
 
-        configured_acct_labels = {(a.strip() or "default") for a in cfg.mail.effective_accounts()}
         lookback_secs = max(1, cfg.mail.lookback_hours) * 3600
         safe_lookback_window = max(0, lookback_secs - 1800)
 
         resolve_ids: list[int] = []
         resolve_fps: list[str] = []
-        for row in unresolved:
-            src = str(row.get("source") or "")
-            exp = row.get("expires_at")
-            is_done = False
+        after_id = 0
+        page_size = 200
+        while not self.is_stopped:
+            batch = self._store.list_unresolved_emitted_findings(limit=page_size, after_id=after_id)
+            if not batch:
+                break
+            after_id = int(batch[-1]["id"])
+            for row in batch:
+                src = str(row.get("source") or "")
+                exp = row.get("expires_at")
+                is_done = False
 
-            # Past calendar event (or mail_calendar clash whose event already ended)
-            if exp is not None and int(exp) < now_ts:
-                is_done = True
+                # Past calendar event (or mail_calendar clash whose event already ended)
+                if exp is not None and int(exp) < now_ts:
+                    is_done = True
 
-            # Mail read/archived (only when mail scan succeeded cleanly, account was NOT truncated,
-            # and finding is still comfortably inside the lookback window)
-            if not is_done and mail_scan_clean and src in {"mail", "mail_calendar"}:
-                skey = str(row.get("source_key") or "").strip()
-                if skey:
-                    acct = skey.split(":", 1)[0] if ":" in skey else "default"
-                    if acct in configured_acct_labels:
-                        not_truncated = (
-                            acct not in truncated_accounts
-                            and acct_unread_counts.get(acct, 0) < cfg.mail.max_messages
+                # Mail read/archived (strict per-account provenance + completeness + message age!)
+                if not is_done and cfg.mail.enabled and src in {"mail", "mail_calendar"}:
+                    skey = str(row.get("source_key") or "").strip()
+                    if skey:
+                        acct = str(row.get("source_account") or "").strip() or (
+                            skey.split(":", 1)[0] if ":" in skey else "default"
                         )
-                        age_secs = now_ts - int(row.get("created_at") or now_ts)
-                        within_lookback = age_secs < safe_lookback_window
-                        if not_truncated and within_lookback and skey not in active_mail_keys:
-                            is_done = True
+                        mid = skey.split(":", 1)[1] if ":" in skey else skey
+                        cov = account_coverage.get(acct)
+                        row_backend = str(row.get("source_backend") or "").strip()
+                        row_folder = str(row.get("source_folder") or "").strip()
+                        if (
+                            cov is not None
+                            and cov.complete
+                            and acct not in truncated_accounts
+                            and row_backend
+                            and cov.backend == row_backend
+                            and self._folders_match(row_folder, cov.folder)
+                        ):
+                            if cov.authoritative_unseen_ids is not None:
+                                # R12: Treat missing or changed UIDVALIDITY epochs conservatively so
+                                # an incomparable UID set can never cause false auto-resolves.
+                                row_uv, _row_uid = mid.split(":", 1) if ":" in mid else ("", mid)
+                                if row_uv:
+                                    if cov.uidvalidity is not None and cov.uidvalidity == row_uv:
+                                        if mid not in cov.authoritative_unseen_ids:
+                                            is_done = True
+                                else:
+                                    if cov.uidvalidity is None:
+                                        raw_msg_ts = row.get("message_ts")
+                                        if raw_msg_ts is not None:
+                                            msg_age_secs = now_ts - int(raw_msg_ts)
+                                            if (-300 <= msg_age_secs < safe_lookback_window) and (mid not in cov.authoritative_unseen_ids):
+                                                is_done = True
+                            else:
+                                not_at_page_cap = acct_unread_counts.get(acct, 0) < cfg.mail.max_messages
+                                raw_msg_ts = row.get("message_ts")
+                                if not_at_page_cap and raw_msg_ts is not None:
+                                    msg_age_secs = now_ts - int(raw_msg_ts)
+                                    within_lookback = (-300 <= msg_age_secs < safe_lookback_window)
+                                    if within_lookback and skey not in active_mail_keys:
+                                        is_done = True
 
-            if is_done:
-                resolve_ids.append(int(row["id"]))
-                fp = str(row.get("fingerprint") or "").strip()
-                if fp:
-                    resolve_fps.append(fp)
+                if is_done:
+                    resolve_ids.append(int(row["id"]))
+
+            if len(batch) < page_size:
+                break
 
         if not resolve_ids:
             return 0
-        if resolve_fps and self._emit_resolve is not None:
-            try:
-                self._emit_resolve({"fingerprints": resolve_fps, "reason": "read_or_past"})
-            except Exception:
-                return 0
-        self._store.mark_resolved(resolve_ids, now_ts=now_ts)
-        return len(resolve_ids)
+        # R06: Mark findings resolved AND enqueue pending_resolves in ONE atomic SQLite transaction!
+        resolved_n, _fps = self._store.mark_resolved_and_enqueue(
+            resolve_ids,
+            reason="read_or_past",
+            enqueue_resolve=True,
+            now_ts=now_ts,
+        )
+        return resolved_n
 
     # ── Slash command (/comms) ────────────────────────────────────────────
 
@@ -586,7 +933,14 @@ class CommsController:
             return self._handle_calendar(tokens[1:])
         if sub == "interval":
             if len(tokens) < 2:
-                return f"Current fallback scan interval: `{self._get_config().interval_hours}h` (e.g. `/comms interval 0.5`)."
+                cur_h = float(self._get_config().interval_hours)
+                whole_idle = cur_h >= 1.0 and abs(cur_h - round(cur_h)) < 1e-6
+                sched_note = (
+                    "native `idle_task` (honors `min_idle_hours`)"
+                    if whole_idle
+                    else "exact background poller (Hermes exposes no sub-hour idle API; `min_idle_hours` applies to whole-hour intervals >= 1h)"
+                )
+                return f"Current fallback scan interval: `{cur_h}h` ({sched_note}; e.g. `/comms interval 0.5`)."
             try:
                 hours = float(tokens[1].replace(",", "."))
             except ValueError:
@@ -595,7 +949,13 @@ class CommsController:
                 return "Allowed range: `0.25` (15 min) to `168` hours."
             self._set_config("interval_hours", hours)
             mins = int(round(hours * 60))
-            return f"Scan interval set to **`{hours}h`** ({mins} min)."
+            whole_idle = hours >= 1.0 and abs(hours - round(hours)) < 1e-6
+            mode_note = (
+                "via native `idle_task` (honors `min_idle_hours`)"
+                if whole_idle
+                else "via exact background poller (`min_idle_hours` applies to whole-hour intervals >= 1h)"
+            )
+            return f"Scan interval set to **`{hours}h`** ({mins} min, {mode_note})."
         if sub == "doctor":
             return self.format_doctor()
         if sub == "health":
@@ -825,7 +1185,7 @@ class CommsController:
         if action == "discover":
             cals, err = self._in_scope(lambda: self._calendar_lister(cfg, now_dt=self._now_provider()))
             if err:
-                return f"Calendar discovery failed: {err}"
+                return f"Calendar discovery failed: {sanitize_error_message(err, max_len=180)}"
             if not cals:
                 return "No readable Google Calendars found."
             active_set = set(cfg.calendar_ids)
@@ -856,6 +1216,39 @@ class CommsController:
             )
         return "Realtime email watching (`IMAP IDLE`) is now **`off`** (periodic interval scan continues)."
 
+    def add_watch_item_validated(self, pattern: str, *, expire_days: Any = 30) -> tuple[bool, str]:
+        """Validate and add a watch item with literal *pattern* separated from options (L01)."""
+        clean_pattern = " ".join(str(pattern or "").strip().split())
+        if not clean_pattern:
+            return False, "Watch pattern must not be empty."
+        if isinstance(expire_days, bool) or not isinstance(expire_days, int) or not (0 <= expire_days <= 365):
+            return False, "Invalid --days value: must be an integer between 0 (no expiry) and 365."
+        now_ts = int(self._now_provider().timestamp())
+        self._store.prune_expired_watch_items(now_ts=now_ts)
+        try:
+            wid, created = self._store.add_watch_item(clean_pattern, expire_days=expire_days, now_ts=now_ts)
+        except ValueError as exc:
+            return False, str(exc)
+        verb = "Added" if created else "Updated"
+        exp_desc = f"for `{expire_days}d`" if expire_days > 0 else "without expiry"
+        return (
+            True,
+            f"{verb} mail watch item `#{wid}`: **`{clean_pattern}`** ({exp_desc}, `[HIGH]` priority, 0 tokens).",
+        )
+
+    @staticmethod
+    def _parse_days_int(raw: str) -> Optional[int]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            val = int(text)
+        except ValueError:
+            return None
+        if 0 <= val <= 365:
+            return val
+        return None
+
     def _handle_watch(self, args: list[str]) -> str:
         now_ts = int(self._now_provider().timestamp())
         self._store.prune_expired_watch_items(now_ts=now_ts)
@@ -881,15 +1274,29 @@ class CommsController:
         if action == "add" and len(args) >= 2:
             expire_days = 30
             pattern_parts: list[str] = []
+            literal_mode = False
             idx = 1
             while idx < len(args):
                 tok = args[idx]
-                if tok in {"--days", "-d"} and idx + 1 < len(args) and args[idx + 1].isdigit():
-                    expire_days = max(0, min(int(args[idx + 1]), 365))
+                if not literal_mode and tok == "--":
+                    literal_mode = True
+                    idx += 1
+                    continue
+                if not literal_mode and tok in {"--days", "-d"}:
+                    if idx + 1 >= len(args):
+                        return "Invalid --days option: missing integer value (allowed range: 0..365)."
+                    parsed = self._parse_days_int(args[idx + 1])
+                    if parsed is None:
+                        return f"Invalid --days value `{args[idx + 1]}` (allowed range: 0..365)."
+                    expire_days = parsed
                     idx += 2
                     continue
-                if tok.lower().startswith("days=") and tok.split("=", 1)[1].isdigit():
-                    expire_days = max(0, min(int(tok.split("=", 1)[1]), 365))
+                if not literal_mode and (tok.lower().startswith("--days=") or tok.lower().startswith("-d=") or tok.lower().startswith("days=")):
+                    raw_val = tok.split("=", 1)[1]
+                    parsed = self._parse_days_int(raw_val)
+                    if parsed is None:
+                        return f"Invalid --days value `{raw_val}` (allowed range: 0..365)."
+                    expire_days = parsed
                     idx += 1
                     continue
                 pattern_parts.append(tok)
@@ -897,12 +1304,8 @@ class CommsController:
             pattern = " ".join(pattern_parts).strip()
             if not pattern:
                 return "Usage: `/comms watch add <keywords/sender> [--days N]`"
-            wid, created = self._store.add_watch_item(pattern, expire_days=expire_days, now_ts=now_ts)
-            verb = "Added" if created else "Updated"
-            exp_desc = f"for `{expire_days}d`" if expire_days > 0 else "without expiry"
-            return (
-                f"{verb} mail watch item `#{wid}`: **`{pattern}`** ({exp_desc}, `[HIGH]` priority, 0 tokens)."
-            )
+            _ok, msg = self.add_watch_item_validated(pattern, expire_days=expire_days)
+            return msg
         if action in {"remove", "rm", "delete", "del"} and len(args) >= 2:
             ident = " ".join(args[1:]).strip()
             removed = self._store.remove_watch_item(ident)
@@ -920,7 +1323,7 @@ class CommsController:
             state = "on" if cfg.llm_triage else "off (0 tokens)"
             return "\n".join([
                 f"**Optional Stage 2 AI Header Triage:** `{state}`",
-                f"- Per-scan cap: `{cfg.max_llm_triage_per_scan}` uncached ambiguous human mail(s) (batched 1 call/scan) | Cached decisions: `{cached}` | Host LLM: {llm_ready}",
+                f"- Per-scan cap: `{cfg.max_llm_triage_per_scan}` uncached ambiguous mail(s) & provider call(s) (batched 1 call/scan) | Cached decisions: `{cached}` | Host LLM: {llm_ready}",
                 f"- Privacy gate: `{privacy_state}`",
                 "- Scope: strictly headers-only (`From` + `Subject`, never bodies); bulk, promo, OTP codes, VIP, Watch & Stage 1 matches never hit the LLM.",
                 "- Model routing: follows Hermes default unless pinned under `auxiliary.lookout_mail_triage` in `config.yaml`.",
@@ -992,15 +1395,21 @@ class CommsController:
         return "`on` (waiting for `shadow`/`active` mode)"
 
     def _handle_warmup(self, args: list[str]) -> str:
-        cfg = self._get_config().mail
+        full_cfg = self._get_config()
+        cfg = full_cfg.mail
         if not cfg.enabled:
             return "Email scanning is currently `off`. Enable it with `/comms mail on` first."
         limit = 100
         if args and args[0].isdigit():
             limit = max(10, min(int(args[0]), 200))
-        headers, backend, err = self._in_scope(lambda: self._warmup_reader(cfg, limit=limit, now_dt=self._now_provider()))
-        if err and not headers:
-            return f"Warmup failed ({backend}): {err}"
+        need_sec = self._scan_requires_secret_scope(full_cfg, for_warmup=True)
+        headers, backend, err = self._in_scope(
+            lambda: self._warmup_reader(cfg, limit=limit, now_dt=self._now_provider()),
+            require_secret_scope=need_sec,
+        )
+        safe_err = sanitize_error_message(err, max_len=180) if err else None
+        if safe_err and not headers:
+            return f"Warmup failed ({backend}): {safe_err}"
         candidates = suggest_vip_candidates(
             headers,
             existing_vips=cfg.vip_senders,
@@ -1009,7 +1418,7 @@ class CommsController:
             limit=10,
         )
         if not candidates:
-            note = f"\n*(Note: {err})*" if err else ""
+            note = f"\n*(Note: {safe_err})*" if safe_err else ""
             return (
                 f"Scanned `{len(headers)}` recent envelope headers (`{backend}`, read-only, 0 LLM tokens) — "
                 f"no new recurring human VIP candidates found (minimum 2 emails, excluding newsletters and existing rules).{note}"
@@ -1022,8 +1431,8 @@ class CommsController:
             name_part = f"**{cand['name']}** — " if cand["name"] else ""
             lines.append(f"{idx}. {name_part}`{cand['email']}` ({cand['count']} emails)")
         lines.append("Promote any contact with `/comms vip add <email>` (or simply say: \"treat <email> as VIP\").")
-        if err:
-            lines.append(f"*(Partial note: {err})*")
+        if safe_err:
+            lines.append(f"*(Partial note: {safe_err})*")
         return "\n".join(lines)
 
     def _switch_mode(self, new_mode: str) -> str:
@@ -1047,6 +1456,8 @@ class CommsController:
             else "off (0 tokens)"
         )
         watch_count = self._store.count_watch_items(now_ts=int(self._now_provider().timestamp()))
+        pending_res = self._store.count_pending_resolves()
+        res_note = f" | Pending resolves: `{pending_res}`" if pending_res else ""
         return "\n".join([
             f"**hermes-lookout-comms** (profile `{self._profile_name_provider()}`)",
             f"- Mode: `{cfg.mode}` | Event bridge: {bridge}",
@@ -1055,11 +1466,21 @@ class CommsController:
             f"- Realtime email (`IMAP IDLE`): {self._format_realtime_summary(cfg)}",
             f"- Calendar (read-only): `{'on' if cfg.calendar.enabled else 'off'}` (backend={cfg.calendar.backend}, calendars=[{cal_ids}], lookahead={cfg.calendar.lookahead_hours}h)",
             f"- Source health: `{self._format_health_summary(cfg)}`",
-            f"- Recorded findings: `{self._store.count_findings()}` | Fallback interval: `{cfg.interval_hours}h`",
+            f"- Recorded findings: `{self._store.count_findings()}`{res_note} | Fallback interval: `{cfg.interval_hours}h`",
         ])
 
     def format_scan(self, res: CommsScanResult) -> str:
-        resolved_part = f" | Auto-resolved: `{res.resolved_count}`" if res.resolved_count else ""
+        # A18: Distinguish asynchronous scheduled dispatches (awaiting ack) from confirmed deliveries.
+        if self._ack_required:
+            emit_label = f"Dispatched to `hermes-lookout` (awaiting ack): `{res.emitted_count}`"
+            resolved_part = (
+                f" | Auto-resolves dispatched (awaiting ack): `{res.resolved_count}`"
+                if res.resolved_count
+                else ""
+            )
+        else:
+            emit_label = f"Emitted to `hermes-lookout`: `{res.emitted_count}`"
+            resolved_part = f" | Auto-resolved: `{res.resolved_count}`" if res.resolved_count else ""
         filtered_part = f" | Filtered: `{res.filter_summary}`" if res.filter_summary else ""
         triage_part = ""
         if (
@@ -1083,7 +1504,7 @@ class CommsController:
             "**Read-Only Mail & Calendar Scan complete**",
             f"- Email: checked `{res.mail_count}` unread (`{res.mail_backend}`) | "
             f"Calendar: checked `{res.calendar_count}` events (`{res.calendar_backend}`)",
-            f"- New findings: `{len(res.new_findings)}` | Emitted to `hermes-lookout`: `{res.emitted_count}` "
+            f"- New findings: `{len(res.new_findings)}` | {emit_label} "
             f"| Duplicates skipped: `{res.skipped_duplicates}`{resolved_part}{filtered_part}{triage_part}",
         ]
         if res.degraded_sources:
@@ -1101,10 +1522,19 @@ class CommsController:
         lines = [f"**Mail & Calendar Findings ({len(rows)}):**"]
         for r in rows:
             ts = format_timestamp(int(r["created_at"]))
+            dstate = str(r.get("delivery_state") or "").strip().lower()
             if r.get("resolved_at"):
                 sent_tag = " ✓ resolved"
-            elif r["emitted"]:
+            elif dstate == "terminal_declined":
+                sent_tag = " ✗ declined in /lookout"
+            elif dstate == "acked" or (r.get("emitted") and dstate not in {"in_flight", "pending", "standalone", "recorded"}):
                 sent_tag = " → sent to /lookout"
+            elif dstate == "in_flight":
+                sent_tag = " ⏳ in-flight to /lookout (awaiting ack)"
+            elif dstate == "pending":
+                sent_tag = " ↻ pending retry to /lookout"
+            elif dstate == "standalone":
+                sent_tag = " (standalone — Core offline)"
             else:
                 sent_tag = " (local/shadow only)"
             lines.append(f"- `#{r['id']}` [{r['source']}, {ts}]{sent_tag} **{r['title']}**\n  *Why:* {r['reason']}")
@@ -1145,16 +1575,24 @@ class CommsController:
             f"  ai_header_triage:      {'on' if cfg.mail.llm_triage else 'off'} (batched From+Subject, max={cfg.mail.max_llm_triage_per_scan}/scan, privacy_gate={'on' if cfg.mail.triage_privacy_gate else 'off'}, cached={self._store.count_triage_cache()}, ctx.llm={'ready' if self._has_llm_provider() else 'unavailable'})",
             f"  cal_backends_found:    google_oauth=hermes-managed (`hermes auth add hermes-lookout-comms:google-calendar`, ids={list(cfg.calendar.calendar_ids)}), ics_url_secret={has_ics_url}, ics_paths={len(cfg.calendar.ics_paths)}, gog={has_gog}",
             f"  source_health:         {self._format_health_summary(cfg)}",
+            f"  pending_resolves:      {self._store.count_pending_resolves()}",
             f"  write_permissions:     NONE (strictly read-only: never sends mail, never sets \\Seen, never edits events)",
             f"  credentials_boundary:  Hermes secret_scope & managed oauth only (zero direct token/keychain/config file reads)",
             f"  foreign_files_mutated: none (SOUL.md, MEMORY.md, cron/jobs.json, auth.json untouched)",
         ])
 
     def run_teardown(self, *, purge: bool = False) -> str:
+        if self._stop_background is not None:
+            try:
+                self._stop_background()
+            except Exception:
+                pass
         self._store.close()
         lines = [f"Teardown hermes-lookout-comms for profile `{self._profile_name_provider()}`:"]
         if purge:
+            self._stopped.set()
             removed = self._store.purge_data_dir()
+            self._store.shutdown()
             lines.append(
                 "- Isolated data directory `plugin-data/hermes-lookout-comms/` deleted completely."
                 if removed
@@ -1207,7 +1645,7 @@ class CommsController:
         p_ign = sub.add_parser("ignore", help="Manage ignored senders (list | add | remove | clear)")
         p_ign.add_argument("args", nargs="*")
         p_watch = sub.add_parser("watch", help="Manage 0-token mail watch items (list | add | remove | clear)")
-        p_watch.add_argument("args", nargs="*")
+        p_watch.add_argument("args", nargs=argparse.REMAINDER)
         p_mail = sub.add_parser("mail", help="Manage mail accounts (on | off | account | accounts)")
         p_mail.add_argument("args", nargs="*")
         p_cal = sub.add_parser("calendar", help="Manage calendars (on | off | list | add | remove | discover)")

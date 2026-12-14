@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
-from .config import CalendarConfig, create_verified_ssl_context, resolve_env_value
+from .config import CalendarConfig, create_verified_ssl_context, resolve_env_value, sanitize_error_message
 from .mail_reader import find_binary, loads_json_tolerant
 
 GOOGLE_OAUTH_PROVIDER_ID = "google-calendar"
@@ -110,8 +110,9 @@ def _google_calendar_get(
                 True,
             )
         if isinstance(exc, PermissionError):
-            return None, f"Google Calendar OAuth unavailable in this context ({exc})", True
-        return None, f"Google Calendar GET failed: {str(exc)[:160]}", False
+            safe_exc = sanitize_error_message(exc, max_len=140)
+            return None, f"Google Calendar OAuth unavailable in this context ({safe_exc})", True
+        return None, f"Google Calendar GET failed: {sanitize_error_message(exc, max_len=160)}", False
 
     raw_status = getattr(resp, "status", None)
     if raw_status is None:
@@ -357,10 +358,20 @@ def read_calendar_ics(
             continue
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
-            events.extend(parse_ics_text(text, now_dt=now, lookahead_hours=cfg.lookahead_hours))
+            parsed_evs, rrule_warns = parse_ics_text_with_warnings(
+                text,
+                now_dt=now,
+                lookahead_hours=cfg.lookahead_hours,
+            )
+            events.extend(parsed_evs)
+            if rrule_warns:
+                errors.append(
+                    f"incomplete calendar coverage ({p.name}): {len(rrule_warns)} recurring series "
+                    f"use unsupported RRULE ({rrule_warns[0]})"
+                )
             loaded_any = True
         except OSError as exc:
-            errors.append(f"ICS read failed ({p.name}): {exc}")
+            errors.append(f"ICS read failed ({p.name}): {sanitize_error_message(exc, max_len=140)}")
 
     url = resolve_env_value(env, cfg.ics_url_env)
     if url:
@@ -369,10 +380,20 @@ def read_calendar_ics(
         else:
             try:
                 raw = _fetch_ics_https_strict(url, timeout=15.0).decode("utf-8", errors="replace")
-                events.extend(parse_ics_text(raw, now_dt=now, lookahead_hours=cfg.lookahead_hours))
+                parsed_evs, rrule_warns = parse_ics_text_with_warnings(
+                    raw,
+                    now_dt=now,
+                    lookahead_hours=cfg.lookahead_hours,
+                )
+                events.extend(parsed_evs)
+                if rrule_warns:
+                    errors.append(
+                        f"incomplete calendar coverage (remote ICS): {len(rrule_warns)} recurring series "
+                        f"use unsupported RRULE ({rrule_warns[0]})"
+                    )
                 loaded_any = True
             except Exception as exc:
-                errors.append(f"ICS fetch failed: {str(exc)[:180]}")
+                errors.append(f"ICS fetch failed: {sanitize_error_message(exc, secrets=(url,), max_len=160)}")
 
     if not loaded_any and not errors:
         return [], f"no ICS files or {cfg.ics_url_env} configured"
@@ -382,19 +403,13 @@ def read_calendar_ics(
     return events, ("; ".join(errors) if errors else None)
 
 
-def parse_ics_text(
+def parse_ics_text_with_warnings(
     text: str,
     *,
     now_dt: Optional[datetime] = None,
     lookahead_hours: int = 48,
-) -> list[CalendarEvent]:
-    """Pure-stdlib RFC 5545 ``VEVENT`` parser filtering to ``[now, now + lookahead_hours]``.
-
-    Supports nested ``VALARM`` isolation, ``TZID=`` timezones via stdlib ``zoneinfo``,
-    ``DURATION``, ``EXDATE``, ``RECURRENCE-ID`` overrides, and ``RRULE`` expansion
-    (``DAILY`` / ``WEEKLY`` / ``MONTHLY`` / ``YEARLY`` with ``INTERVAL``, ``BYDAY``,
-    ``UNTIL``, and ``COUNT``).
-    """
+) -> tuple[list[CalendarEvent], list[str]]:
+    """Parse RFC 5545 ``VEVENT``s and return ``(events, unsupported_rrule_warnings)`` (A17)."""
     now = now_dt or datetime.now().astimezone()
     tz = now.tzinfo or timezone.utc
     horizon = now + timedelta(hours=max(1, lookahead_hours))
@@ -457,6 +472,7 @@ def parse_ics_text(
                     override_dates_by_uid.setdefault(uid, set()).add((rec_dt.year, rec_dt.month, rec_dt.day))
 
     events: list[CalendarEvent] = []
+    warnings: list[str] = []
     for item in raw_vevents:
         expanded = _expand_ics_vevent(
             item["fields"],
@@ -466,10 +482,32 @@ def parse_ics_text(
             horizon=horizon,
             overrides_by_uid=overrides_by_uid,
             override_dates_by_uid=override_dates_by_uid,
+            warnings_out=warnings,
         )
         events.extend(expanded)
 
     events.sort(key=lambda ev: ev.start)
+    return events, warnings
+
+
+def parse_ics_text(
+    text: str,
+    *,
+    now_dt: Optional[datetime] = None,
+    lookahead_hours: int = 48,
+) -> list[CalendarEvent]:
+    """Pure-stdlib RFC 5545 ``VEVENT`` parser filtering to ``[now, now + lookahead_hours]``.
+
+    Supports nested ``VALARM`` isolation, ``TZID=`` timezones via stdlib ``zoneinfo``,
+    ``DURATION``, ``EXDATE``, ``RECURRENCE-ID`` overrides, and ``RRULE`` expansion
+    (``DAILY`` / ``WEEKLY`` / ``MONTHLY`` / ``YEARLY`` with ``INTERVAL``, ``BYDAY``,
+    ``BYMONTH``, ``BYMONTHDAY``, ``UNTIL``, and ``COUNT``).
+    """
+    events, _warnings = parse_ics_text_with_warnings(
+        text,
+        now_dt=now_dt,
+        lookahead_hours=lookahead_hours,
+    )
     return events
 
 
@@ -505,10 +543,10 @@ def read_calendar_gog(
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return [], str(exc)
+        return [], sanitize_error_message(exc, max_len=200)
     if proc.returncode != 0:
         err_text = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        return [], err_text[:220]
+        return [], sanitize_error_message(err_text, max_len=220)
     return parse_gog_events(proc.stdout, now_dt=now, lookahead_hours=cfg.lookahead_hours), None
 
 
@@ -677,24 +715,25 @@ def _nth_weekday_of_month(year: int, month: int, weekday: int, nth: int) -> Opti
     return None
 
 
-def _generate_rrule_starts(
+def _generate_rrule_starts_checked(
     start_native: datetime,
     rrule_raw: str,
     *,
     horizon: datetime,
     default_tz: Any,
     all_day: bool,
-) -> list[datetime]:
-    """Expand common RFC 5545 ``RRULE`` occurrences up to *horizon* (DST-safe wall clock)."""
+) -> tuple[list[datetime], Optional[str]]:
+    """Expand common RFC 5545 ``RRULE`` occurrences and report unsupported combinations (A17)."""
     parts: dict[str, str] = {}
     for seg in (rrule_raw or "").split(";"):
         if "=" in seg:
             k, v = seg.split("=", 1)
             parts[k.strip().upper()] = v.strip()
 
+    rule_preview = str(rrule_raw or "").strip()[:64]
     freq = parts.get("FREQ", "").upper()
     if freq not in {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}:
-        return [start_native]
+        return [start_native], f"unsupported FREQ in {rule_preview!r}"
 
     try:
         interval = max(1, int(parts.get("INTERVAL", "1")))
@@ -716,13 +755,50 @@ def _generate_rrule_starts(
                 parsed_until = parsed_until + timedelta(days=1) - timedelta(seconds=1)
             until_dt = parsed_until
 
+    unsupported_clauses = {"BYYEARDAY", "BYWEEKNO", "BYSETPOS", "BYHOUR", "BYMINUTE", "BYSECOND"}
+    if any(k in parts for k in unsupported_clauses):
+        return [start_native], rule_preview
+
     byday_specs: list[tuple[Optional[int], int]] = []
     if parts.get("BYDAY"):
         for tok in parts["BYDAY"].split(","):
             m = _BYDAY_TOKEN_RE.match(tok.strip())
-            if m:
-                nth = int(m.group(1)) if m.group(1) else None
-                byday_specs.append((nth, _WEEKDAY_MAP[m.group(2).upper()]))
+            if not m:
+                return [start_native], rule_preview
+            nth = int(m.group(1)) if m.group(1) else None
+            byday_specs.append((nth, _WEEKDAY_MAP[m.group(2).upper()]))
+
+    bymonths: list[int] = []
+    if parts.get("BYMONTH"):
+        for tok in parts["BYMONTH"].split(","):
+            try:
+                mv = int(tok.strip())
+            except ValueError:
+                return [start_native], rule_preview
+            if not (1 <= mv <= 12):
+                return [start_native], rule_preview
+            bymonths.append(mv)
+        bymonths = sorted(set(bymonths))
+
+    bymonthdays: list[int] = []
+    if parts.get("BYMONTHDAY"):
+        for tok in parts["BYMONTHDAY"].split(","):
+            try:
+                dv = int(tok.strip())
+            except ValueError:
+                return [start_native], rule_preview
+            if dv == 0 or not (-31 <= dv <= 31):
+                return [start_native], rule_preview
+            bymonthdays.append(dv)
+        bymonthdays = sorted(set(bymonthdays))
+
+    def _resolve_monthdays(days_in_m: int, specs: list[int]) -> list[int]:
+        resolved: list[int] = []
+        for dv in specs:
+            d = dv if dv > 0 else (days_in_m + 1 + dv)
+            if 1 <= d <= days_in_m:
+                resolved.append(d)
+        return sorted(set(resolved))
 
     tz = start_native.tzinfo or default_tz
     base_time = (start_native.hour, start_native.minute, start_native.second)
@@ -754,20 +830,30 @@ def _generate_rrule_starts(
         return True
 
     if freq == "DAILY":
+        if bymonths or bymonthdays or any(nth is not None for nth, _wd in byday_specs):
+            return [start_native], rule_preview
+        allowed_wds = {wd for _nth, wd in byday_specs} if byday_specs else None
         cur_date = start_native.date()
-        # Fast-forward when unbounded by COUNT and far in the past
         if max_count is None:
             min_date = (horizon - timedelta(days=366)).date()
             if cur_date < min_date:
                 steps = ((min_date - cur_date).days // interval) * interval
                 cur_date = cur_date + timedelta(days=max(0, steps))
         for _ in range(max_iters):
+            if allowed_wds is not None and cur_date.weekday() not in allowed_wds:
+                cand_check = _make_dt(cur_date.year, cur_date.month, cur_date.day)
+                if cand_check > horizon or (until_dt is not None and cand_check > until_dt):
+                    break
+                cur_date = cur_date + timedelta(days=interval)
+                continue
             cand = _make_dt(cur_date.year, cur_date.month, cur_date.day)
             if not _accept(cand):
                 break
             cur_date = cur_date + timedelta(days=interval)
 
     elif freq == "WEEKLY":
+        if bymonths or bymonthdays or any(nth is not None for nth, _wd in byday_specs):
+            return [start_native], rule_preview
         weekdays = sorted({wd for _nth, wd in byday_specs}) if byday_specs else [start_native.weekday()]
         week_monday = start_native.date() - timedelta(days=start_native.weekday())
         if max_count is None:
@@ -788,12 +874,14 @@ def _generate_rrule_starts(
             week_monday = week_monday + timedelta(weeks=interval)
 
     elif freq == "MONTHLY":
+        if bymonths or (bymonthdays and byday_specs):
+            return [start_native], rule_preview
         y, mo = start_native.year, start_native.month
         stop = False
         for _ in range(max_iters):
             cands_days: list[int] = []
+            days_in_m = calendar.monthrange(y, mo)[1]
             if byday_specs:
-                days_in_m = calendar.monthrange(y, mo)[1]
                 for nth, wd in byday_specs:
                     if nth is not None:
                         day = _nth_weekday_of_month(y, mo, wd, nth)
@@ -802,8 +890,9 @@ def _generate_rrule_starts(
                     else:
                         cands_days.extend(d for d in range(1, days_in_m + 1) if datetime(y, mo, d).weekday() == wd)
                 cands_days = sorted(set(cands_days))
+            elif bymonthdays:
+                cands_days = _resolve_monthdays(days_in_m, bymonthdays)
             else:
-                days_in_m = calendar.monthrange(y, mo)[1]
                 if start_native.day <= days_in_m:
                     cands_days = [start_native.day]
             for d in cands_days:
@@ -811,24 +900,66 @@ def _generate_rrule_starts(
                 if not _accept(cand):
                     stop = True
                     break
-            if stop or _make_dt(y, mo, 1) > horizon:
+            if stop or _make_dt(y, mo, 1) > horizon or (until_dt is not None and _make_dt(y, mo, 1) > until_dt):
                 break
             y, mo = _advance_months(y, mo, interval)
 
     elif freq == "YEARLY":
+        if (byday_specs and not bymonths) or (bymonthdays and byday_specs):
+            return [start_native], rule_preview
+        target_months = bymonths if bymonths else [start_native.month]
         y = start_native.year
-        mo = start_native.month
+        stop = False
         for _ in range(max_iters):
-            days_in_m = calendar.monthrange(y, mo)[1]
-            if start_native.day <= days_in_m:
-                cand = _make_dt(y, mo, start_native.day)
-                if not _accept(cand):
+            for mo in target_months:
+                days_in_m = calendar.monthrange(y, mo)[1]
+                cands_days_y: list[int] = []
+                if byday_specs:
+                    for nth, wd in byday_specs:
+                        if nth is not None:
+                            day = _nth_weekday_of_month(y, mo, wd, nth)
+                            if day is not None:
+                                cands_days_y.append(day)
+                        else:
+                            cands_days_y.extend(
+                                d for d in range(1, days_in_m + 1) if datetime(y, mo, d).weekday() == wd
+                            )
+                    cands_days_y = sorted(set(cands_days_y))
+                elif bymonthdays:
+                    cands_days_y = _resolve_monthdays(days_in_m, bymonthdays)
+                elif start_native.day <= days_in_m:
+                    cands_days_y = [start_native.day]
+                for d in cands_days_y:
+                    cand = _make_dt(y, mo, d)
+                    if not _accept(cand):
+                        stop = True
+                        break
+                if stop:
                     break
-            if y > horizon.year + 1:
+            if stop or y > horizon.year + 1 or (until_dt is not None and y > until_dt.year + 1):
                 break
             y += interval
 
-    return results
+    return results, None
+
+
+def _generate_rrule_starts(
+    start_native: datetime,
+    rrule_raw: str,
+    *,
+    horizon: datetime,
+    default_tz: Any,
+    all_day: bool,
+) -> list[datetime]:
+    """Expand common RFC 5545 ``RRULE`` occurrences up to *horizon* (DST-safe wall clock)."""
+    starts, _warn = _generate_rrule_starts_checked(
+        start_native,
+        rrule_raw,
+        horizon=horizon,
+        default_tz=default_tz,
+        all_day=all_day,
+    )
+    return starts
 
 
 def _expand_ics_vevent(
@@ -840,6 +971,7 @@ def _expand_ics_vevent(
     horizon: datetime,
     overrides_by_uid: Mapping[str, set[int]],
     override_dates_by_uid: Mapping[str, set[tuple[int, int, int]]],
+    warnings_out: Optional[list[str]] = None,
 ) -> list[CalendarEvent]:
     status_val = _unescape_ics(fields["STATUS"][1]).upper() if "STATUS" in fields else ""
     if status_val == "CANCELLED":
@@ -898,13 +1030,15 @@ def _expand_ics_vevent(
         if all_day:
             excluded_dates.update(override_dates_by_uid.get(uid, ()))
 
-    starts = _generate_rrule_starts(
+    starts, rrule_warn = _generate_rrule_starts_checked(
         start_native,
         rrule_raw,
         horizon=horizon,
         default_tz=default_tz,
         all_day=all_day,
     )
+    if rrule_warn and warnings_out is not None:
+        warnings_out.append(rrule_warn)
     out: list[CalendarEvent] = []
     for idx, occ_native in enumerate(starts):
         s_local = occ_native.astimezone(default_tz)

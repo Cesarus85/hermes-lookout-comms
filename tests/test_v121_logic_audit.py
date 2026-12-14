@@ -126,7 +126,10 @@ class TestV121CommsLogicAudit(unittest.TestCase):
         with mock.patch("hermes_lookout_comms_pkg.mail_reader.imaplib.IMAP4_SSL", return_value=fake_conn):
             items, err = read_mail_imap(MailConfig(backend="imap"), now_dt=self.now, env=env)
 
-        self.assertIsNone(err)
+        # H04 fix: corrupt UID 999 is isolated so valid messages survive, AND an explicit
+        # incomplete-fetch error is propagated so auto-resolve will NOT treat the scan as complete.
+        self.assertIsNotNone(err)
+        self.assertIn("incomplete IMAP fetch", err or "")
         self.assertEqual([m.msg_id for m in items], ["777:102", "777:101"])
         self.assertTrue(any(c[0] == "search" for c in fake_conn.uid_calls))
         self.assertIn("Rechnung_123", items[1].subject.replace(" ", "_"))

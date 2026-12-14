@@ -103,6 +103,8 @@ class Stage2TriageResult:
     succeeded_calls: int = 0
     provider_errors: int = 0
     skipped_privacy: int = 0
+    parse_errors: int = 0
+    request_successes: int = 0
 
 
 def sanitize_header_field(value: str, *, max_len: int = 200) -> str:
@@ -314,6 +316,8 @@ def parse_triage_batch_response(
         return None
 
     wanted = {str(eid).strip() for eid in expected_ids if str(eid).strip()}
+    seen_ids: set[str] = set()
+    conflicting_ids: set[str] = set()
     mapped: dict[str, TriageDecision] = {}
     for entry in rows:
         if not isinstance(entry, dict):
@@ -322,8 +326,14 @@ def parse_triage_batch_response(
         if raw_id is None:
             continue
         eid = str(raw_id).strip().lstrip("#").strip("[]")
-        if eid not in wanted or eid in mapped:
+        if eid not in wanted:
             continue
+        if eid in seen_ids:
+            # Duplicate/conflicting ID in batch output -> reject so ambiguous item is re-evaluated (M03).
+            conflicting_ids.add(eid)
+            mapped.pop(eid, None)
+            continue
+        seen_ids.add(eid)
         dec = _validate_decision_payload(entry, model=model)
         if dec is not None:
             mapped[eid] = dec
@@ -383,9 +393,14 @@ def run_stage2_llm_triage(
     privacy_gate: bool = True,
     multi_account: bool = False,
     now_ts: Optional[int] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> Stage2TriageResult:
-    """Evaluate ambiguous unread human emails via cached, batched, privacy-gated, fail-open LLM triage."""
-    if not mails:
+    """Evaluate ambiguous unread human emails via cached, batched, privacy-gated, fail-open LLM triage.
+
+    ``max_calls`` caps BOTH per-scan uncached candidates AND total provider calls per scan
+    so malformed batch fallbacks never exceed the configured cost budget (M04).
+    """
+    if not mails or (is_cancelled is not None and is_cancelled()):
         return Stage2TriageResult((), 0, 0, 0, ())
 
     cap = max(1, min(int(max_calls), 20))
@@ -399,6 +414,8 @@ def run_stage2_llm_triage(
     llm_calls = 0
     succeeded_calls = 0
     provider_errors = 0
+    parse_errors = 0
+    request_successes = 0
     consecutive_provider_errors = 0
     cache_hits = 0
     skipped_cap = 0
@@ -406,6 +423,8 @@ def run_stage2_llm_triage(
     uncached: list[tuple[str, MailEnvelope]] = []
 
     def _record_decision(cache_key: str, mail: MailEnvelope, decision: TriageDecision) -> None:
+        if is_cancelled is not None and is_cancelled():
+            return
         store.put_triage_cache(
             cache_key,
             actionable=decision.actionable,
@@ -426,8 +445,14 @@ def run_stage2_llm_triage(
                 )
             )
 
-    # 1. Resolve all cache hits first (0 tokens, never starved by uncached cap)
+    # 1. Enforce privacy gate BEFORE cache hits so newly enabled privacy blocks old cached
+    #    sensitive positives with 0 LLM calls (M06).
     for mail in mails:
+        if is_cancelled is not None and is_cancelled():
+            break
+        if privacy_gate and is_sensitive_mail_header(mail.sender, mail.subject):
+            skipped_privacy += 1
+            continue
         key = triage_cache_key(mail)
         cached = store.get_triage_cache(key)
         if cached is not None:
@@ -442,10 +467,11 @@ def run_stage2_llm_triage(
                         multi_account=multi_account,
                     )
                 )
-        elif privacy_gate and is_sensitive_mail_header(mail.sender, mail.subject):
-            skipped_privacy += 1
         else:
             uncached.append((key, mail))
+
+    if is_cancelled is not None and is_cancelled():
+        return Stage2TriageResult((), 0, cache_hits, 0, (), 0, 0, skipped_privacy, 0, 0)
 
     # 2. Prioritize uncached candidates newest-first (round-robin across accounts)
     prioritized = _prioritize_uncached_mails(uncached, multi_account=multi_account)
@@ -476,8 +502,10 @@ def run_stage2_llm_triage(
                 errors.append(err_msg)
             # Provider failed — fail fast instead of hammering single-item retries
             remaining_for_single = []
-            skipped_cap += max(0, len(active_slice) - 1)
+            skipped_cap += len(active_slice)
         else:
+            if is_cancelled is not None and is_cancelled():
+                return Stage2TriageResult((), llm_calls, cache_hits, skipped_cap, tuple(errors[:3]), 0, provider_errors, skipped_privacy, parse_errors, request_successes)
             parsed_map = parse_triage_batch_response(raw_batch, list(id_to_pair.keys()))
             if parsed_map:
                 missing: list[tuple[str, MailEnvelope]] = []
@@ -488,15 +516,20 @@ def run_stage2_llm_triage(
                         _record_decision(pair[0], pair[1], dec)
                     else:
                         missing.append(pair)
+                if not missing:
+                    request_successes += 1
                 remaining_for_single = missing
             else:
+                parse_errors += 1
                 err_msg = "AI triage batch response unparseable; falling back to single-item triage"
                 if err_msg not in errors:
                     errors.append(err_msg)
                 remaining_for_single = list(active_slice)
 
-    # 4. Single-item triage loop (used for 1 mail, non-batch callers, or fallback on missing batch IDs)
+    # 4. Single-item triage loop (used for 1 mail, non-batch callers, or fallback on missing/conflicting batch IDs)
     for idx, (key, mail) in enumerate(remaining_for_single):
+        if is_cancelled is not None and is_cancelled():
+            break
         if llm_calls >= cap:
             skipped_cap += len(remaining_for_single) - idx
             break
@@ -517,14 +550,19 @@ def run_stage2_llm_triage(
                 errors.append(err_msg)
             continue
 
+        if is_cancelled is not None and is_cancelled():
+            break
+
         consecutive_provider_errors = 0
         decision = parse_triage_response(raw_response)
         if decision is None:
+            parse_errors += 1
             err_msg = "AI triage skipped (unparseable model response)"
             if err_msg not in errors:
                 errors.append(err_msg)
             continue
 
+        request_successes += 1
         succeeded_calls += 1
         _record_decision(key, mail, decision)
 
@@ -537,4 +575,6 @@ def run_stage2_llm_triage(
         succeeded_calls=succeeded_calls,
         provider_errors=provider_errors,
         skipped_privacy=skipped_privacy,
+        parse_errors=parse_errors,
+        request_successes=request_successes,
     )

@@ -4,7 +4,7 @@
 
 A strictly **read-only Email & Calendar companion plugin** for **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** and **[`hermes-lookout`](https://github.com/Cesarus85/hermes-lookout)** — bundled with the ready-to-install **Hermes Lookout Complete Pack** (`hermes-pack-comms.yaml`).
 
-Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDLE`** with zero polling and zero LLM tokens while idle), a transparent **2-Stage Hybrid Triage Pipeline** (0-token deterministic Stage 1 + optional opt-in headers-only AI Stage 2), read-only **VIP contact warmup**, natural-language rule management (`comms_rules`), and cross-source **Mail ↔ Calendar conflict detection** — without ever risking accidental sends, read-flag changes, or calendar edits.
+Get near-real-time alerts for genuinely important emails (via **RFC 2177 `IMAP IDLE`** with zero polling and zero LLM tokens while idle), a transparent **2-Stage Hybrid Triage Pipeline** (0-token deterministic Stage 1 + optional opt-in headers-only AI Stage 2), read-only **VIP contact warmup**, natural-language rule management (`comms_rules`), and cross-source **Mail ↔ Calendar conflict detection** — strictly read-only by architecture so the plugin cannot send mail, alter read flags, or edit calendar events.
 
 ---
 
@@ -20,12 +20,14 @@ Get near-instant alerts for genuinely important emails (via **RFC 2177 `IMAP IDL
   - Remote `.ics` calendar URLs enforce `https://` with verified TLS and refuse non-`https://` or cross-host/cross-port redirects so private ICS links can never be downgraded or leaked across hosts.
 - **Hermes-native credentials boundary & multiplex-safe scoping:** All secrets (`LOOKOUT_IMAP_*`, `LOOKOUT_CALENDAR_ICS_URL`) are resolved strictly through Hermes's profile-scoped `agent.secret_scope.get_secret` (binding the profile secret scope cleanly on background poller & `IMAP IDLE` threads under `gateway.multiplex_profiles: true`), and Google Calendar OAuth is stored and refreshed exclusively by Hermes (`hermes auth add hermes-lookout-comms:google-calendar`). This plugin never reads `.env` files, `auth.json`, third-party CLI configs, keychains, or token files directly.
 - **Zero-residue & profile-isolated:** Never touches `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, `auth.json`, or unrelated `config.yaml` keys. All plugin state (dedup ledger, per-source health tracking, and Stage 2 triage cache) lives solely in `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db`.
-- **Zero external Python dependencies:** 100% Python standard library. Passes `hermes plugins validate` with `security scan — safe`, `no core override`, `runs in the plugin host`, and verified `declared tools`.
+- **Dependency Policy & Plugin Host Isolation:** Uses only the Python standard library and officially documented public Hermes plugin APIs (`agent.secret_scope` and `hermes_cli.plugin_provider_requests` for managed OAuth via `credentialed_provider_request`). No mandatory third-party `pip` dependencies and no undocumented Hermes internal imports. Verified compatible with `plugins.isolation: host` and passes `hermes plugins validate` with `security scan — safe`, `no core override`, `runs in the plugin host`, and verified `declared tools`.
 - **Safe defaults:** Starts in `shadow` mode (local preview only) with Stage 2 AI triage **`off`** (`0` LLM tokens out of the box).
 
 ---
 
-## 2-Stage Hybrid Detection Architecture (`v1.3.0`)
+## 2-Stage Hybrid Detection Architecture (`v1.3.2`)
+
+*(See [CHANGELOG.md](CHANGELOG.md) for full release notes and upgrade details.)*
 
 `hermes-lookout-comms` separates fast, zero-cost deterministic detection from optional semantic understanding so you never waste tokens on newsletters, routine OTP codes, or obvious signals:
 
@@ -37,7 +39,8 @@ Unread Mail Envelope (From + Subject only — never bodies)
    │     2. Ignore Senders (/comms ignore)                                       → Dropped
    │     3. Watch Items (/comms watch — "tell me when X arrives")                → [HIGH] Watch Match
    │     4. VIP Senders (/comms vip)                                             → [HIGH] VIP Mail
-   │     5. Routine OTP / 2FA Verification Codes (keeping real security alerts)  → Dropped
+   │     5. Routine OTP / 2FA Verification Codes (keeping security incidents,    → Dropped / Redacted
+   │        redacting any inline OTP/PIN/TAN codes before forwarding)
    │     6. Bulk / Newsletter / NoReply (except urgent transactional alerts)     → Dropped
    │     7. Calendar-Invite Cross-Check (accepted in calendar → zero duplicates) → Skipped / Tailored
    │     8. Keywords, German compounds & human time/day cues (promo-guarded)     → Important Mail
@@ -119,7 +122,7 @@ auxiliary:
 
 - **Read-Only 0-Token Contact Warmup (`/comms warmup`):** Inspects only recent `From` + `Date` envelope headers (never fetches bodies, never sets `\Seen`, never auto-adds anything) and suggests recurring human correspondents (≥ 2 emails) as VIP candidates.
 - **Natural-Language Agent Tool (`comms_rules` + active tool-routing prompt hint):** Just talk to your agent — *"let me know when an email from Amazon or Dana's contract arrives"*, *"treat @school.example as VIP"*, *"ignore emails from offers@shop.example"*, *"turn on AI mail header triage"*, *"discover my Google calendars"*, or *"suggest VIP contacts from my recent inbox"*. When `mode: active`, a compact system-prompt routing hint ensures the agent invokes `comms_rules` (even behind Hermes progressive tool search) instead of writing custom IMAP/himalaya watcher scripts or cron jobs.
-- **Automatic Auto-Resolve (`hermes-lookout-comms:resolve`):** As soon as a notified email (Stage 1 or Stage 2) is read/archived or a notified calendar event ends, `hermes-lookout-comms` signals `hermes-lookout` to automatically close (`resolved`) the matching inbox item — fail-safe: mail auto-resolve runs only after an error-free scan and guards against `max_messages` truncation.
+- **Reliable Asynchronous Delivery & Auto-Resolve (`hermes-lookout-comms:finding`, `:resolve`, `hermes-lookout:ack`):** Durable SQLite-backed delivery tracking, asynchronous acknowledgements (`hermes-lookout:ack`), idempotent per-operation delivery IDs, and bounded exponential retry backoff improve resilience to transient Core unloads, restarts, and missing acknowledgements. Mail auto-resolve runs only after an error-free, complete snapshot for that exact account/folder (preserving partial IMAP results on backend fallback, treating missing `SEARCH` responses as incomplete, and handling missing or changed IMAP `UIDVALIDITY` epochs conservatively).
 
 ### Acting on an Alert (Creating Calendar Events, Tasks, or Replies)
 
@@ -135,7 +138,7 @@ Because `hermes-lookout-comms` is **strictly read-only by design**, it never sen
 ## Supported Backends (macOS & Linux)
 
 ### Email (`mail.backend: auto | himalaya | gog | imap` + optional Realtime `IMAP IDLE`)
-- **Realtime Mode (`/comms realtime on`, RFC 2177 `IMAP IDLE` + fail-open RFC 2971 `IMAP ID`):** Keeps a single sleeping TLS connection open using **`EXAMINE INBOX`** (read-only enforced by the IMAP server). Built for long-lived stability behind home routers/NATs and across sleep/wake cycles: enables OS-level TCP Keepalive (`SO_KEEPALIVE`), uses non-poisoning `select.select` + `SSLSocket.pending()` waiting (safe across Python 3.11–3.14+), renews every 8 minutes via read-only `EXAMINE` with strictly monotonic **`UIDNEXT`** verification (so delete-then-receive sequences, `DONE` races, slow scans, or brief reconnects never miss an email), sends fail-open RFC 2971 client `ID`, uses **0 polling and 0 LLM tokens while idle**, and reacts within ~2–5 seconds when a new email arrives. Works with any standard IMAP provider (Gmail, Fastmail, iCloud, GMX, Posteo, Proton Bridge, Office 365 with IMAP, self-hosted Dovecot/Cyrus) via Hermes profile secrets (`LOOKOUT_IMAP_*`, plus optional per-account `LOOKOUT_IMAP_*_<ACCOUNT>` overrides and legacy `PROACTIVE_IMAP_*` fallback).
+- **Realtime Mode (`/comms realtime on`, RFC 2177 `IMAP IDLE` + fail-open RFC 2971 `IMAP ID`):** Keeps a sleeping TLS connection open using **`EXAMINE INBOX`** (read-only enforced by the IMAP server), enabling OS-level TCP Keepalive (`SO_KEEPALIVE`) and non-poisoning `select.select` + `SSLSocket.pending()` waiting (Python 3.9–3.14). IMAP IDLE provides near-real-time detection with reconnect handling, `UIDNEXT` verification, fail-open RFC 2971 client `ID`, and periodic fallback scans while using zero polling and zero LLM tokens while idle. Detection latency and coverage depend on server behavior, connectivity, configured scan limits (`max_messages`), and mailbox activity. Works with standard IMAP providers (Gmail, Fastmail, iCloud, GMX, Posteo, Proton Bridge, Office 365 with IMAP, self-hosted Dovecot/Cyrus) via Hermes profile secrets (`LOOKOUT_IMAP_*`, plus optional per-account `LOOKOUT_IMAP_*_<ACCOUNT>` overrides and legacy `PROACTIVE_IMAP_*` fallback).
 - **`imap` *(recommended for macOS & headless Linux — zero extra CLI tools)*:** Pure Python stdlib `imaplib.IMAP4_SSL` + `BODY.PEEK`. Configure credentials in your Hermes profile secrets (resolved strictly via `agent.secret_scope.get_secret`):
   ```dotenv
   LOOKOUT_IMAP_HOST=imap.example.com
@@ -151,7 +154,7 @@ Because `hermes-lookout-comms` is **strictly read-only by design**, it never sen
   hermes auth add hermes-lookout-comms:google-calendar
   ```
   Supports **multiple calendars** and built-in read-only auto-discovery (`/comms calendar discover`) for shared Family or Team calendars.
-- **`ics` *(works anywhere with zero OAuth setup)*:** Pure-stdlib RFC 5545 parser for local `.ics` files or a private read-only `https://` ICS URL in Hermes profile secrets (Google Calendar secret ICS link, iCloud, Nextcloud, Outlook):
+- **`ics` *(works anywhere with zero OAuth setup)*:** Pure-stdlib RFC 5545 parser for local `.ics` files or a private read-only `https://` ICS URL in Hermes profile secrets (Google Calendar secret ICS link, iCloud, Nextcloud, Outlook). Supports bounded recurrence expansion (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY`, `BYDAY`, `BYMONTH`, `BYMONTHDAY`, `EXDATE`, `RECURRENCE-ID`) and surfaces an explicit incomplete-coverage warning whenever unsupported RFC 5545 recurrence combinations appear (never inventing dates):
   ```dotenv
   LOOKOUT_CALENDAR_ICS_URL="https://calendar.google.com/calendar/ical/..."
   ```
@@ -178,7 +181,7 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 /comms scan                          # Run a safe read-only preview scan in shadow mode
 /comms inbox                         # Review recorded local findings
 /comms mode active                   # Forward findings & auto-resolves to hermes-lookout
-/comms realtime on                   # Enable near-instant IMAP IDLE (EXAMINE INBOX, read-only)
+/comms realtime on                   # Enable near-real-time IMAP IDLE (EXAMINE INBOX, read-only)
 /comms triage on                     # Optional: enable Stage 2 headers-only AI triage (default off)
 ```
 
@@ -195,14 +198,14 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 | `/comms scan` | Trigger an immediate read-only Mail & Calendar scan (shows filter & AI triage stats) |
 | `/comms inbox [clear]` | List or clear locally recorded findings |
 | `/comms warmup [limit]` | Suggest recurring human VIP candidates from recent envelope headers (read-only, 0 tokens) |
-| `/comms triage <on\|off\|status\|limit <1..20>\|clear-cache>` | Toggle or configure optional Stage 2 headers-only AI mail triage (default `off`) |
+| `/comms triage <on\|off\|status\|limit <1..20>\|privacy <on\|off>\|clear-cache>` | Toggle or configure optional Stage 2 headers-only AI mail triage & privacy gate (default `off`, privacy gate `on`) |
 | `/comms realtime <on\|off\|status>` | Toggle or inspect RFC 2177 `IMAP IDLE` realtime watching |
 | `/comms vip [list\|add <addr>\|remove <addr>\|clear]` | Manage VIP senders (always pass through as `[HIGH]`) |
 | `/comms ignore [list\|add <addr>\|remove <addr>\|clear]` | Manage ignored senders (always dropped) |
 | `/comms mail <on\|off\|account <name>>` | Toggle email scanning or switch single account |
 | `/comms mail accounts [list\|add <name>\|remove <name>\|clear]` | Monitor multiple email accounts in parallel (adds `[account]` tags & per-account IDLE) |
 | `/comms calendar <on\|off\|list\|add <id>\|remove <id>\|discover>` | Manage calendars or discover readable Google Calendars via read-only GET |
-| `/comms interval <hours>` | Set fallback polling interval (`0.25` to `168` hours, default `0.5` = 30 min) |
+| `/comms interval <hours>` | Set fallback polling interval (`0.25` to `168` hours, default `0.5` = 30 min; whole-hour intervals `>= 1h` run via Hermes's native `idle_task` honoring `min_idle_hours`, while sub-hour and fractional-hour intervals such as `0.5h` or `1.5h` run on exact cadence via the background poller because Hermes exposes no sub-hour idle-time API) |
 | `/comms health [status\|threshold <0..50>\|reset]` | Inspect per-source degraded failure counters (`mail`, `calendar`, `ai_triage`) and configure the consecutive-failure alert threshold (default `3`, auto-heals on recovery) |
 | `/comms doctor` | Verify detected backends, source health, Stage 2 `ctx.llm` readiness, read-only guarantees & zero-residue status |
 
@@ -213,8 +216,15 @@ hermes plugins pack install https://raw.githubusercontent.com/Cesarus85/hermes-l
 | **Local files written** | Strictly `<HERMES_HOME>/plugin-data/hermes-lookout-comms/comms.db` (`0700`/`0600`) and `plugins.entries.hermes-lookout-comms` inside `<HERMES_HOME>/config.yaml`. Never mutates `SOUL.md`, `MEMORY.md`, `cron/jobs.json`, or `auth.json`. |
 | **Credentials & transport** | Resolves `LOOKOUT_IMAP_*` and `LOOKOUT_CALENDAR_ICS_URL` strictly via Hermes's profile-scoped `agent.secret_scope.get_secret` (multiplex-safe on background threads). Google Calendar OAuth uses Hermes's managed `oauth:` grant (`credentialed_provider_request`, `calendar.readonly` scope). All `IMAP4_SSL` sockets enforce `ssl.create_default_context()` certificate & hostname verification; remote ICS fetches enforce `https://` and refuse cross-host or scheme-downgrade redirects. Never reads `.env`, `auth.json`, third-party CLI configs, keychains, or token files directly. |
 | **External permissions** | **Strictly read-only:** `IMAP EXAMINE INBOX` / `BODY.PEEK`, `himalaya envelope list`, `gog --gmail-no-send`, HTTP `GET` to Google Calendar v3 (`www.googleapis.com`) or configured `https://` `.ics` URLs. Never fetches email bodies, never sets `\Seen`, never sends mail, never edits calendar events. |
-| **Optional Stage 2 AI triage** | **Off by default (`0` tokens).** When opted in (`/comms triage on`), sends **only** sanitized `From` + `Subject` headers of remaining ambiguous human emails through Hermes's host-owned `ctx.llm` facade (cached 30 days in `comms.db`, bounded per-scan cap, fail-open). |
+| **Optional Stage 2 AI triage** | **Off by default (`0` tokens).** When opted in (`/comms triage on`), sends **only** sanitized `From` + `Subject` headers of remaining ambiguous human emails through Hermes's host-owned `ctx.llm` facade (cached 30 days in `comms.db`, bounded per-scan cap on uncached candidates and provider calls, fail-open). With `mail.triage_privacy_gate: true` (default), sensitive banking/IBAN/PIN/password/medical headers never enter Stage 2 (including previously cached entries). |
+| **Sensitive payload disclosure** | Sensitive Stage 1/Stage 2 findings (including security incidents containing verification codes) keep full detail locally in `/comms inbox`, while event payloads emitted to `hermes-lookout` redact raw sensitive subjects, senders, and inline codes (`sensitive: true`) to prevent them from entering automatic chat/gateway model context. |
 | **Clean removal** | `hermes comms teardown --purge` deletes `plugin-data/hermes-lookout-comms/` completely. |
+
+### Upgrade & Backward Compatibility
+
+- **In-place SQLite upgrades:** Existing SQLite databases are upgraded in place through additive migrations (delivery state tracking, durable `pending_resolves` / `completed_resolves`, account/folder/event provenance, and privacy flags) designed to preserve existing findings, VIP/Ignore/Watch rules, source-health information, and Stage 2 triage cache entries.
+- **Conservative legacy provenance:** Accountless pre-upgrade findings are never merged across unrelated accounts on matching subject + local UID alone; unambiguous re-identifications preserve existing fingerprints and `hermes-lookout` linkages.
+- **Companion pairing:** Pairs seamlessly with `hermes-lookout` (`v1.2.4` recommended for full asynchronous `hermes-lookout:ack` delivery and resolve confirmation) and continues working standalone when `hermes-lookout` is not installed.
 
 ### Clean Uninstall (Zero Residue)
 

@@ -26,6 +26,7 @@ from .config import (
     MailConfig,
     create_verified_ssl_context,
     resolve_imap_account_secrets,
+    sanitize_error_message,
 )
 
 _EXTRA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
@@ -55,13 +56,36 @@ def find_binary(name: str) -> Optional[str]:
     return None
 
 
-def _read_single_account_mail_detailed(
+@dataclass(frozen=True)
+class MailAccountSnapshot:
+    """Per-account scan provenance and completeness metadata for fail-safe auto-resolve (H04/H05/M12/R12)."""
+
+    account_label: str
+    backend: str
+    folder: str
+    complete: bool
+    authoritative_unseen_ids: Optional[frozenset[str]] = None
+    uidvalidity: Optional[str] = None
+
+
+def _infer_uidvalidity_from_ids(auth_ids: Optional[frozenset[str]]) -> Optional[str]:
+    if not auth_ids:
+        return None
+    for mid in auth_ids:
+        if ":" in mid:
+            uv = mid.split(":", 1)[0].strip()
+            if uv.isdigit():
+                return uv
+    return None
+
+
+def _read_single_account_mail_snapshot(
     cfg: MailConfig,
     *,
     now: datetime,
     environ: Optional[Mapping[str, str]],
     multi_account: bool = False,
-) -> tuple[list[MailEnvelope], str, Optional[str], bool]:
+) -> tuple[list[MailEnvelope], str, Optional[str], bool, Optional[frozenset[str]], Optional[str]]:
     order: list[str]
     if cfg.backend != "auto":
         order = [cfg.backend]
@@ -82,17 +106,34 @@ def _read_single_account_mail_detailed(
             order.append("gog")
 
     if not order:
-        return [], "none", "No email backend configured/found (himalaya, gog, or LOOKOUT_IMAP_*).", False
+        return [], "none", "No email backend configured/found (himalaya, gog, or LOOKOUT_IMAP_*).", True, None, None
 
     errors: list[str] = []
+    label = cfg.account.strip() or "default"
+    folder = cfg.folder or "INBOX"
     for backend in order:
+        auth_unseen: Optional[frozenset[str]] = None
+        uidvalidity: Optional[str] = None
         if backend == "imap":
-            items, err, truncated = _read_mail_imap_detailed(
-                cfg,
-                now_dt=now,
-                env=environ,
-                multi_account=multi_account,
-            )
+            if _read_mail_imap_snapshot is _DEFAULT_READ_MAIL_IMAP_SNAPSHOT:
+                items, err, truncated, auth_unseen, uidvalidity = _read_mail_imap_snapshot_epoch(
+                    cfg,
+                    now_dt=now,
+                    env=environ,
+                    multi_account=multi_account,
+                )
+            else:
+                raw_imap = _read_mail_imap_snapshot(
+                    cfg,
+                    now_dt=now,
+                    env=environ,
+                    multi_account=multi_account,
+                )
+                if len(raw_imap) == 5:
+                    items, err, truncated, auth_unseen, uidvalidity = raw_imap  # type: ignore[misc]
+                else:
+                    items, err, truncated, auth_unseen = raw_imap
+                    uidvalidity = _infer_uidvalidity_from_ids(auth_unseen)
         elif backend == "himalaya":
             items, err, truncated = _read_mail_himalaya_detailed(cfg, now_dt=now)
         elif backend == "gog":
@@ -100,12 +141,33 @@ def _read_single_account_mail_detailed(
         else:
             continue
         if err is None:
-            label = cfg.account.strip() or "default"
-            tagged = [replace(m, account_label=label, folder=cfg.folder or "INBOX") for m in items]
-            return tagged, backend, None, truncated
+            tagged = [replace(m, account_label=label, folder=folder) for m in items]
+            return tagged, backend, None, truncated, auth_unseen, uidvalidity
+        # R08: If a primary backend actually connected and retrieved valid partial envelopes,
+        # NEVER fall through to an alternative backend that could return an empty list and
+        # discard valid items or falsely heal source health / trigger false auto-resolves!
+        if items:
+            tagged_partial = [replace(m, account_label=label, folder=folder) for m in items]
+            return tagged_partial, backend, err, True, None, None
         errors.append(f"{backend}: {err}")
 
-    return [], order[0], (" | ".join(errors) if errors else None), False
+    return [], order[0], (" | ".join(errors) if errors else None), True, None, None
+
+
+def _read_single_account_mail_detailed(
+    cfg: MailConfig,
+    *,
+    now: datetime,
+    environ: Optional[Mapping[str, str]],
+    multi_account: bool = False,
+) -> tuple[list[MailEnvelope], str, Optional[str], bool]:
+    items, backend, err, truncated, _auth, _uv = _read_single_account_mail_snapshot(
+        cfg,
+        now=now,
+        environ=environ,
+        multi_account=multi_account,
+    )
+    return items, backend, err, truncated
 
 
 def _read_single_account_mail(
@@ -126,6 +188,94 @@ def _read_single_account_mail(
 _DEFAULT_READ_SINGLE_ACCOUNT_MAIL = _read_single_account_mail
 
 
+def read_unread_mail_snapshot(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[list[MailEnvelope], str, Optional[str], set[str], dict[str, MailAccountSnapshot]]:
+    """Fetch recent unread mail envelopes plus per-account completeness/provenance snapshots."""
+    if not cfg.enabled:
+        return [], "disabled", None, set(), {}
+    now = now_dt or datetime.now().astimezone()
+    environ = env
+    folder = cfg.folder or "INBOX"
+
+    accounts = cfg.effective_accounts()
+    use_detailed = _read_single_account_mail is _DEFAULT_READ_SINGLE_ACCOUNT_MAIL
+    if len(accounts) <= 1:
+        acct = accounts[0] if accounts else ""
+        label = acct or "default"
+        single_cfg = replace(cfg, account=acct, accounts=())
+        if use_detailed:
+            items, backend, err, truncated, auth_unseen, uidvalidity = _read_single_account_mail_snapshot(
+                single_cfg,
+                now=now,
+                environ=environ,
+                multi_account=False,
+            )
+        else:
+            items, backend, err = _read_single_account_mail(single_cfg, now=now, environ=environ)
+            truncated = bool(err is not None)
+            auth_unseen = None
+            uidvalidity = None
+        incomplete = bool(truncated or err is not None)
+        cov = {
+            label: MailAccountSnapshot(
+                account_label=label,
+                backend=backend,
+                folder=folder,
+                complete=not incomplete,
+                authoritative_unseen_ids=auth_unseen if not incomplete else None,
+                uidvalidity=uidvalidity if not incomplete else None,
+            )
+        }
+        return items, backend, err, ({label} if incomplete else set()), cov
+
+    all_items: list[MailEnvelope] = []
+    backends: list[str] = []
+    errors: list[str] = []
+    truncated_accounts: set[str] = set()
+    coverage: dict[str, MailAccountSnapshot] = {}
+    for acct in accounts:
+        label = acct or "default"
+        single_cfg = replace(cfg, account=acct, accounts=())
+        if use_detailed:
+            items, backend, err, truncated, auth_unseen, uidvalidity = _read_single_account_mail_snapshot(
+                single_cfg,
+                now=now,
+                environ=environ,
+                multi_account=True,
+            )
+        else:
+            items, backend, err = _read_single_account_mail(single_cfg, now=now, environ=environ)
+            truncated = bool(err is not None)
+            auth_unseen = None
+            uidvalidity = None
+        if backend and backend not in backends:
+            backends.append(backend)
+        # Always preserve valid envelopes even on partial fetch failure (H04).
+        if items:
+            all_items.extend(items)
+        incomplete = bool(truncated or err is not None)
+        if err:
+            errors.append(f"[{label}] {err}")
+        if incomplete:
+            truncated_accounts.add(label)
+        coverage[label] = MailAccountSnapshot(
+            account_label=label,
+            backend=backend,
+            folder=folder,
+            complete=not incomplete,
+            authoritative_unseen_ids=auth_unseen if not incomplete else None,
+            uidvalidity=uidvalidity if not incomplete else None,
+        )
+
+    backend_str = "+".join(backends) if backends else "none"
+    err_str = "; ".join(errors) if errors else None
+    return all_items, backend_str, err_str, truncated_accounts, coverage
+
+
 def read_unread_mail_detailed(
     cfg: MailConfig,
     *,
@@ -136,57 +286,12 @@ def read_unread_mail_detailed(
 
     Returns ``(envelopes, backend_used, optional_error, truncated_account_labels)``.
     """
-    if not cfg.enabled:
-        return [], "disabled", None, set()
-    now = now_dt or datetime.now().astimezone()
-    environ = env
-
-    accounts = cfg.effective_accounts()
-    use_detailed = _read_single_account_mail is _DEFAULT_READ_SINGLE_ACCOUNT_MAIL
-    if len(accounts) <= 1:
-        acct = accounts[0] if accounts else ""
-        single_cfg = replace(cfg, account=acct, accounts=())
-        if use_detailed:
-            items, backend, err, truncated = _read_single_account_mail_detailed(
-                single_cfg,
-                now=now,
-                environ=environ,
-                multi_account=False,
-            )
-        else:
-            items, backend, err = _read_single_account_mail(single_cfg, now=now, environ=environ)
-            truncated = False
-        label = acct or "default"
-        return items, backend, err, ({label} if truncated else set())
-
-    all_items: list[MailEnvelope] = []
-    backends: list[str] = []
-    errors: list[str] = []
-    truncated_accounts: set[str] = set()
-    for acct in accounts:
-        single_cfg = replace(cfg, account=acct, accounts=())
-        if use_detailed:
-            items, backend, err, truncated = _read_single_account_mail_detailed(
-                single_cfg,
-                now=now,
-                environ=environ,
-                multi_account=True,
-            )
-        else:
-            items, backend, err = _read_single_account_mail(single_cfg, now=now, environ=environ)
-            truncated = False
-        if backend and backend not in backends:
-            backends.append(backend)
-        if err:
-            errors.append(f"[{acct or 'default'}] {err}")
-        else:
-            all_items.extend(items)
-            if truncated:
-                truncated_accounts.add(acct or "default")
-
-    backend_str = "+".join(backends) if backends else "none"
-    err_str = "; ".join(errors) if errors else None
-    return all_items, backend_str, err_str, truncated_accounts
+    items, backend_str, err_str, truncated_accounts, _cov = read_unread_mail_snapshot(
+        cfg,
+        now_dt=now_dt,
+        env=env,
+    )
+    return items, backend_str, err_str, truncated_accounts
 
 
 def read_unread_mail(
@@ -239,13 +344,13 @@ def _read_mail_himalaya_detailed(
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            return [], str(exc), False
+            return [], sanitize_error_message(exc, max_len=200), False
         if proc.returncode == 0:
             break
     assert proc is not None
     if proc.returncode != 0:
         err_text = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        return [], err_text[:220], False
+        return [], sanitize_error_message(err_text, max_len=220), False
     raw_out = (proc.stdout or "").strip()
     if raw_out:
         parsed_raw = loads_json_tolerant(raw_out, default=None)
@@ -357,10 +462,10 @@ def _read_mail_gog_detailed(
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return [], str(exc), False
+        return [], sanitize_error_message(exc, max_len=200), False
     if proc.returncode != 0:
         err_text = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        return [], err_text[:220], False
+        return [], sanitize_error_message(err_text, max_len=220), False
     raw_out = (proc.stdout or "").strip()
     if raw_out:
         parsed_raw = loads_json_tolerant(raw_out, default=None)
@@ -407,6 +512,26 @@ def parse_gog_gmail(raw_json: str, *, now_dt: Optional[datetime] = None) -> list
     return out
 
 
+def _parse_imap_search_uids(status: Any, data: Any) -> tuple[Optional[list[bytes]], Optional[str]]:
+    """Parse IMAP ``UID SEARCH`` response, distinguishing ``('OK', [b''])`` from ``('OK', [None])`` (A07).
+
+    Python's ``imaplib._untagged_response()`` returns ``('OK', [None])`` when the server omits an
+    untagged ``* SEARCH`` response; treating ``None`` as empty would falsely auto-resolve unread mail.
+    """
+    if status != "OK":
+        return None, f"IMAP UID SEARCH failed (status={status})"
+    if not isinstance(data, (list, tuple)) or len(data) == 0:
+        return None, "missing IMAP SEARCH response"
+    uids: list[bytes] = []
+    for item in data:
+        if not isinstance(item, (bytes, bytearray)):
+            return None, "missing untagged IMAP SEARCH response"
+        raw = bytes(item).strip()
+        if raw:
+            uids.extend(raw.split())
+    return uids, None
+
+
 def _extract_imap_uidvalidity(conn: Any) -> str:
     """Extract numeric ``UIDVALIDITY`` from an ``imaplib`` connection after ``EXAMINE``."""
     if hasattr(conn, "response"):
@@ -443,13 +568,13 @@ def _extract_imap_uidvalidity(conn: Any) -> str:
     return ""
 
 
-def _read_mail_imap_detailed(
+def _read_mail_imap_snapshot_epoch(
     cfg: MailConfig,
     *,
     now_dt: Optional[datetime] = None,
     env: Optional[Mapping[str, str]] = None,
     multi_account: bool = False,
-) -> tuple[list[MailEnvelope], Optional[str], bool]:
+) -> tuple[list[MailEnvelope], Optional[str], bool, Optional[frozenset[str]], Optional[str]]:
     acct = cfg.account.strip()
     host, user, password, port = resolve_imap_account_secrets(
         cfg,
@@ -459,7 +584,7 @@ def _read_mail_imap_detailed(
     )
     if not (host and user and password):
         acct_note = f" for account '{acct}'" if acct else ""
-        return [], f"missing profile secrets{acct_note} ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})", False
+        return [], f"missing profile secrets{acct_note} ({cfg.imap_host_env}, {cfg.imap_user_env}, {cfg.imap_pass_env})", True, None, None
 
     now = now_dt or datetime.now().astimezone()
     cutoff = now - timedelta(hours=max(1, cfg.lookback_hours))
@@ -469,25 +594,44 @@ def _read_mail_imap_detailed(
         conn.login(user, password)
         status, _ = conn.select(cfg.folder, readonly=True)
         if status != "OK":
-            return [], f"could not open folder {cfg.folder!r} read-only", False
+            return [], f"could not open folder {cfg.folder!r} read-only", True, None, None
         uidvalidity = _extract_imap_uidvalidity(conn)
+        epoch = uidvalidity or None
         status, data = conn.uid("search", None, "UNSEEN")
-        if status != "OK" or not data or not data[0]:
-            return [], None, False
-        all_uids = data[0].split()
+        all_uids, search_err = _parse_imap_search_uids(status, data)
+        if search_err is not None or all_uids is None:
+            return [], search_err or f"IMAP UID SEARCH UNSEEN failed (status={status})", True, None, None
+        if not all_uids:
+            # Genuinely successful empty UNSEEN search ('OK', [b'']) -> authoritative empty unread set + UIDVALIDITY epoch.
+            return [], None, False, frozenset(), epoch
+        auth_ids: set[str] = set()
+        for raw_u in all_uids:
+            uid_s = raw_u.decode("ascii", errors="ignore").strip()
+            if uid_s:
+                auth_ids.add(f"{uidvalidity}:{uid_s}" if uidvalidity else uid_s)
         truncated = len(all_uids) > cfg.max_messages
         msg_uids = all_uids[-cfg.max_messages:]
         envelopes: list[MailEnvelope] = []
+        fetch_failures = 0
+        last_fetch_err = ""
         for raw_uid in reversed(msg_uids):
             try:
                 st, fetched = conn.uid("fetch", raw_uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
                 if st != "OK" or not fetched:
+                    fetch_failures += 1
+                    last_fetch_err = f"FETCH status={st}"
                     continue
                 header_bytes = b""
+                found_tuple = False
                 for part in fetched:
                     if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
                         header_bytes = bytes(part[1])
+                        found_tuple = True
                         break
+                if not found_tuple:
+                    fetch_failures += 1
+                    last_fetch_err = "missing header payload"
+                    continue
                 sender, subject, dt = _parse_rfc822_headers(header_bytes, default_tz=now.tzinfo or timezone.utc)
                 if dt is not None and dt < cutoff:
                     continue
@@ -502,17 +646,57 @@ def _read_mail_imap_detailed(
                     source_backend="imap",
                     folder=cfg.folder or "INBOX",
                 ))
-            except Exception:
+            except Exception as exc:
+                fetch_failures += 1
+                last_fetch_err = f"{type(exc).__name__}: {sanitize_error_message(exc, secrets=(password,), max_len=80)}"
                 continue
-        return envelopes, None, truncated
+        if fetch_failures > 0:
+            err_msg = f"incomplete IMAP fetch ({fetch_failures}/{len(msg_uids)} envelope(s) failed: {last_fetch_err})"
+            return envelopes, err_msg, True, None, None
+        return envelopes, None, truncated, frozenset(auth_ids), epoch
     except Exception as exc:
-        return [], str(exc)[:220], False
+        return [], sanitize_error_message(exc, secrets=(password,), max_len=220) or type(exc).__name__, True, None, None
     finally:
         if conn is not None:
             try:
                 conn.logout()
             except Exception:
                 pass
+
+
+def _read_mail_imap_snapshot(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[Mapping[str, str]] = None,
+    multi_account: bool = False,
+) -> tuple[list[MailEnvelope], Optional[str], bool, Optional[frozenset[str]]]:
+    items, err, incomplete, auth_ids, _epoch = _read_mail_imap_snapshot_epoch(
+        cfg,
+        now_dt=now_dt,
+        env=env,
+        multi_account=multi_account,
+    )
+    return items, err, incomplete, auth_ids
+
+
+_DEFAULT_READ_MAIL_IMAP_SNAPSHOT = _read_mail_imap_snapshot
+
+
+def _read_mail_imap_detailed(
+    cfg: MailConfig,
+    *,
+    now_dt: Optional[datetime] = None,
+    env: Optional[Mapping[str, str]] = None,
+    multi_account: bool = False,
+) -> tuple[list[MailEnvelope], Optional[str], bool]:
+    items, err, incomplete, _auth = _read_mail_imap_snapshot(
+        cfg,
+        now_dt=now_dt,
+        env=env,
+        multi_account=multi_account,
+    )
+    return items, err, incomplete
 
 
 def read_mail_imap(
@@ -685,10 +869,11 @@ def _read_single_account_warmup_headers(
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, check=False)
             except (OSError, subprocess.SubprocessError) as exc:
-                last_err = f"himalaya: {exc}"
+                last_err = f"himalaya: {sanitize_error_message(exc, max_len=160)}"
                 continue
             if proc.returncode != 0:
-                last_err = f"himalaya: {(proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()[:180]}"
+                raw_out = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                last_err = f"himalaya: {sanitize_error_message(raw_out, max_len=160)}"
                 continue
             return parse_himalaya_warmup_headers(proc.stdout, now_dt=now), "himalaya", None
 
@@ -711,9 +896,13 @@ def _read_single_account_warmup_headers(
                     last_err = f"imap: could not EXAMINE {cfg.folder!r}"
                     continue
                 st, data = conn.uid("search", None, "ALL")
-                if st != "OK" or not data or not data[0]:
+                all_uids, search_err = _parse_imap_search_uids(st, data)
+                if search_err is not None or all_uids is None:
+                    last_err = f"imap: {search_err or f'UID SEARCH ALL failed (status={st})'}"
+                    continue
+                if not all_uids:
                     return [], "imap", None
-                msg_uids = data[0].split()[-cap:]
+                msg_uids = all_uids[-cap:]
                 headers_out: list[tuple[str, Optional[datetime]]] = []
                 for raw_uid in reversed(msg_uids):
                     try:
@@ -732,7 +921,7 @@ def _read_single_account_warmup_headers(
                         continue
                 return headers_out, "imap", None
             except Exception as exc:
-                last_err = f"imap: {str(exc)[:180]}"
+                last_err = f"imap: {sanitize_error_message(exc, secrets=(password,), max_len=160)}"
                 continue
             finally:
                 if conn is not None:
@@ -758,10 +947,11 @@ def _read_single_account_warmup_headers(
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, check=False)
             except (OSError, subprocess.SubprocessError) as exc:
-                last_err = f"gog: {exc}"
+                last_err = f"gog: {sanitize_error_message(exc, max_len=160)}"
                 continue
             if proc.returncode != 0:
-                last_err = f"gog: {(proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()[:180]}"
+                raw_out = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                last_err = f"gog: {sanitize_error_message(raw_out, max_len=160)}"
                 continue
             envs = parse_gog_gmail(proc.stdout, now_dt=now)
             return [(e.sender, e.received_at) for e in envs if e.sender], "gog", None

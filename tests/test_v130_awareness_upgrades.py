@@ -78,14 +78,18 @@ class TestV130AwarenessUpgrades(unittest.TestCase):
             MailEnvelope("hum1", "Alice <alice@example.org>", "Can you bring the ladder?", self.now, True, "imap"),
         ]
         findings, stats = analyze_comms_with_stats(mails=mails, events=[], now_dt=self.now)
-        self.assertEqual(findings, [])
+        # M01 fix: genuine security incidents are promoted directly in Stage 1 (0 tokens, high priority)
+        # so they are never silently lost when Stage 2 is off or when sent from no-reply addresses.
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].priority, "high")
+        self.assertIn("Unusual sign-in activity detected", findings[0].title)
         self.assertEqual(stats.filtered_otp, 2)
         self.assertIn("2 otp/code", stats.format_summary())
-        # Routine OTPs MUST NOT enter Stage 2 ambiguous_human_mails; real security incident & human note DO
+        # Routine OTPs MUST NOT enter Stage 2 ambiguous_human_mails; ordinary human note DOES
         ambig_ids = {m.msg_id for m in stats.ambiguous_human_mails}
         self.assertNotIn("otp1", ambig_ids)
         self.assertNotIn("otp2", ambig_ids)
-        self.assertIn("sec1", ambig_ids)
+        self.assertNotIn("sec1", ambig_ids)
         self.assertIn("hum1", ambig_ids)
 
     # ── 2. Stage 2 Privacy Gate ──

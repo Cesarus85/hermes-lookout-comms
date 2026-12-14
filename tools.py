@@ -201,13 +201,16 @@ def build_comms_rules_handler(controller: CommsController):
                     "ok": False,
                     "error": "Watch pattern must not contain newline or control characters.",
                 })
-            raw_days = args.get("expire_days")
-            days_arg = ""
-            if isinstance(raw_days, int) and not isinstance(raw_days, bool) and 0 <= raw_days <= 365:
-                days_arg = f" --days {raw_days}"
-            msg = controller.handle_slash(f"watch add {value}{days_arg}")
-            ok = msg.startswith(("Added mail watch item", "Updated mail watch item"))
-            return json.dumps({"ok": ok, "action": action, "value": value, "message": msg})
+            raw_days = args.get("expire_days", 30)
+            if raw_days is None:
+                raw_days = 30
+            if isinstance(raw_days, bool) or not isinstance(raw_days, int) or not (0 <= raw_days <= 365):
+                return json.dumps({
+                    "ok": False,
+                    "error": "expire_days must be an integer between 0 (no expiry) and 365.",
+                })
+            ok, msg = controller.add_watch_item_validated(value, expire_days=raw_days)
+            return json.dumps({"ok": ok, "action": action, "value": value, "expire_days": raw_days, "message": msg})
 
         if action == "watch_remove":
             if not value:

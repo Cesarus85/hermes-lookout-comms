@@ -88,40 +88,66 @@ _PROMO_SUBJECT_RE = re.compile(
 # Routine one-time login / 2FA verification codes (0-token noise guard — never waste AI triage
 # calls or trigger false alerts on routine OTPs, while keeping genuine account security incidents).
 _OTP_CODE_SUBJECT_RE = re.compile(
-    r"(?:\b(?:verification|security|login|sign-?in|auth(?:entication)?|confirmation|"
-    r"pass|access|single-?use|one-?time|2fa|mfa)\s+code\b"
-    r"|\b(?:one-?time\s+(?:password|passcode|pin|link)|otp\b|magic\s+link)\b"
-    r"|\b(?:bestätigungscode|sicherheitscode|anmeldecode|verifizierungscode|"
-    r"einmalpasswort|einmalcode|einmal-?pin|zugangscode|freischaltcode|"
-    r"(?:photo|push|sms-?|m)?tan(?:-?code)?)\b"
-    r"|\b(?:your|ihr|dein)\s+(?:code|pin|passcode)\s*(?:is|ist|:)\s*\d{4,8}\b"
-    r"|^\s*\d{6,8}\s+(?:is\s+your|ist\s+ihr|ist\s+dein)\b)",
+    r"(?:\b(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|"
+    r"pass|access|single[\s-]?use|one[\s-]?time|2fa|mfa|sms)[\s-]+(?:code|passcode|pin)\b"
+    r"|\b(?:one[\s-]?time\s+(?:password|passcode|pin|link|code)|otp\b|magic\s+link)\b"
+    r"|\b(?:bestätigungs-?code|sicherheits-?code|anmelde-?code|verifizierungs-?code|"
+    r"einmal-?passwort|einmal-?code|einmal-?pin|zugangs-?code|freischalt-?code|"
+    r"login-?(?:code|passcode)|sms-?code|e-?mail-?code|"
+    r"(?:photo|push|sms-?|m)?tan(?:-(?:code|nummer))?)\b"
+    r"|\b(?:your|ihr|dein)\s+(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*)?(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|code|pin|passcode)\s*(?:is|ist|lautet|:)\s*\d{4,8}\b"
+    r"|\b\d{4,8}\b\s+(?:is\s+your|ist\s+ihr|ist\s+dein)\b)",
     re.IGNORECASE,
 )
 
-# Genuine account-compromise / security warnings that must NEVER be suppressed by the OTP filter.
+# Genuine account-compromise / security warnings that must NEVER be suppressed by the OTP or bulk filter.
 _SECURITY_INCIDENT_RE = re.compile(
-    r"(?:\b(?:unusual|unauthorized|suspicious|unrecognized|blocked)\s+(?:sign-?in|login|access|activity)\b"
-    r"|\b(?:new\s+device\s+signed\s+in|password\s+(?:changed|was\s+changed)|account\s+(?:locked|suspended|compromised))\b"
-    r"|\b(?:verdächtige[nr]?\s+(?:anmeldung|aktivität|zugriff)|unbekanntes\s+gerät|"
-    r"passwort\s+(?:wurde\s+)?geändert|konto\s+gesperrt|wordfence\s+alert)\b)",
+    r"(?:\b(?:unusual|unauthorized|suspicious|unrecognized|blocked|failed)\s+(?:sign[\s-]?in|log[\s-]?in|login|access|activity)\b"
+    r"|\b(?:new\s+(?:device\s+signed\s+in|sign[\s-]?in|login)|password\s+(?:was\s+)?changed?|password\s+change\b|"
+    r"account\s+(?:locked|suspended|compromised|disabled)|security\s+alert|2fa\s+disabled)\b"
+    r"|\b(?:(?:verdächtige[nr]?|ungewöhnliche[nr]?|fehlgeschlagene[nr]?|unbekannte[nr]?)\s+(?:anmeldung|aktivität|zugriff|login)|"
+    r"unbekanntes\s+gerät|neues\s+gerät|neuer\s+login|"
+    r"passwort(?:\s+wurde)?\s+geändert|passwort-?änderung|"
+    r"konto\s+(?:gesperrt|kompromittiert|deaktiviert)|sicherheitswarnung|sicherheitsmeldung|wordfence\s+alert)\b)",
     re.IGNORECASE,
 )
 
 # Sensitive header patterns guarded from leaving the machine to external Stage 2 LLM triage
-# when mail.triage_privacy_gate is enabled (Stage 1 local deterministic rules still apply!).
+# or automatic LLM chat/gateway context (H02/H03/M01).
 _SENSITIVE_HEADER_RE = re.compile(
-    r"(?:\b(?:kontoauszug|finanzübersicht|kreditkarte|depotauszug|wertpapierabrechnung|"
-    r"steuer-?id|steuerbescheid|gehaltsabrechnung|lohnabrechnung|pin-?brief|puk|tan-?brief|"
-    r"bank\s+statement|credit\s+card|tax\s+return|payslip|pay\s+stub|iban|"
+    r"(?:\b(?:kontoausz(?:ug|üge[n]?)|finanzübersicht(?:en)?|kreditkarte[n]?|depotausz(?:ug|üge[n]?)|"
+    r"wertpapierabrechnung(?:en)?|steuer-?id|steuerbescheid(?:e[n]?)?|"
+    r"gehaltsabrechnung(?:en)?|lohnabrechnung(?:en)?|pin-?brief(?:e[n]?)?|puk|tan-?brief(?:e[n]?)?|"
+    r"bank\s+statements?|credit\s+cards?|tax\s+returns?|payslips?|pay\s+stubs?|iban|"
     r"passwort\s+zurücksetzen|password\s+reset|reset\s+(?:your\s+)?password|"
     r"recovery\s+key|wiederherstellungsschlüssel|api[\s_-]?key|access\s+token|"
     r"secret\s+key|private\s+key|seed\s+phrase|backup\s+codes?|"
-    r"laborergebnis|laborbefund|arztbefund|blutwerte|befundbericht|"
-    r"lab\s+results?|test\s+results?|medical\s+record|patient\s+portal|"
-    r"prescription\s+ready|rezept\s+bereit)\b"
-    r"|\bDE\d{2}\s?\d{4}\s?\d{4}\s?\d{4}\b"
+    r"laborergebnis(?:se[n]?)?|laborbefund(?:e[n]?)?|arztbefund(?:e[n]?)?|"
+    r"blutwerte[n]?|blutbild|befundbericht(?:e[n]?)?|laborbericht(?:e[n]?)?|"
+    r"arztbrief(?:e[n]?)?|entlassungsbrief(?:e[n]?)?|krankenakte[n]?|"
+    r"diagnos(?:e[n]?|is|es)|krankschreibung(?:en)?|arbeitsunfähigkeit|"
+    r"biops(?:ie[n]?|y)|patholog(?:ie|y)|radiolog(?:ie|y)|mrt-?befund|ct-?befund|"
+    r"lab\s+results?|test\s+results?|blood\s+(?:test|work|results?)|pathology\s+report|"
+    r"medical\s+(?:record|diagnosis|results?)|clinical\s+(?:results?|report)|patient\s+portal|"
+    r"prescription(?:\s+ready)?|e-?rezept|rezept\s+bereit)\b"
+    r"|\b(?:login|log[\s-]?in|sign[\s-]?in|anmelde|zugangs|sicherheits|bank|banking|card|karten|konto|einmal|start|neue?)[\s_-]+pin\b"
+    r"|\bpin[\s_-]?(?:code|brief|nummer|number)\b"
+    r"|\bpin\s*[:#]\s*\d{4,8}\b"
+    r"|\bDE\d{2}(?:[\s-]?\d{4}){3,4}(?:[\s-]?\d{2})?\b"
+    r"|\b(?:AT|CH|FR|NL|ES|IT|BE|LU)\d{2}(?:[\s-]?\d{4}){3,5}(?:[\s-]?\d{1,4})?\b"
     r"|\b(?:\d{4}[-\s]){3}\d{4}\b)",
+    re.IGNORECASE,
+)
+
+# Detects inline verification/OTP/TAN/passcode/PIN codes inside incident emails so raw codes
+# never enter automatic LLM context (M01/R05C), without false-positiving on promo/postal/order codes.
+_INLINE_SECRET_CODE_RE = re.compile(
+    r"(?:\b(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|passcode|pin)\b[\s:=\-\u2013\u2014#]{0,8}\b\d{4,8}\b"
+    r"|\b(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*(?:code|passcode|pin|token)\b[^\n]{0,24}\b\d{4,8}\b"
+    r"|\b(?:your|ihr|dein)\s+(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*)?(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|code|pin|passcode)\s*(?:is|ist|lautet|:)\s*\d{4,8}\b"
+    r"|\b\d{4,8}\b\s+(?:is\s+(?:your|the)|ist\s+(?:ihr|dein|der))\s+(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*)?(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|code|pin|passcode)\b"
+    r"|\b\d{4,8}\b[\s:\-\u2013\u2014]+(?:(?:your|ihr|dein)\s+)?(?:(?:verification|security|login|log[\s-]?in|sign[\s-]?in|auth(?:entication)?|confirmation|one[\s-]?time|single[\s-]?use|2fa|mfa|sms|bestätigungs|sicherheits|anmelde|verifizierungs|einmal|zugangs|freischalt)[\s-]*(?:code|passcode|pin|token)|(?:otp|totp|hotp|(?:photo|push|sms-?|m)?tan|passcode))\b"
+    r"|\b(?:code|pin|passcode)\s+(?:zur|zum|für|for|to)\s+(?:bestätigung|anmeldung|anmelden|verifizierung|freischaltung|login|log[\s-]?in|sign[\s-]?in|verification|authentication|2fa|mfa)\b[^\n]{0,20}\b\d{4,8}\b)",
     re.IGNORECASE,
 )
 
@@ -217,7 +243,7 @@ _WORD_RE = re.compile(r"[a-zA-ZäöüÄÖÜß0-9]{3,}")
 @dataclass(frozen=True)
 class CommsFinding:
     fingerprint: str
-    source: str               # mail | calendar | mail_calendar
+    source: str               # mail | calendar | mail_calendar | source_health
     title: str
     reason: str
     suggested_action: str
@@ -225,17 +251,48 @@ class CommsFinding:
     source_key: str = ""      # e.g. "gmail:42" for mail auto-resolve
     expires_at: Optional[int] = None  # Unix timestamp when calendar event ends
     priority: str = "normal"  # high | normal | low
+    source_backend: str = ""  # e.g. "imap", "himalaya", "gog"
+    source_account: str = ""  # e.g. "gmail", "default"
+    source_folder: str = ""   # e.g. "INBOX"
+    source_event_id: str = "" # Calendar event UID for unambiguous mail_calendar disambiguation
+    message_ts: Optional[int] = None  # original mail received_at unix timestamp
+    sensitive: bool = False   # True when headers contain banking/medical/credential/code data
+    legacy_fingerprints: tuple[str, ...] = ()
 
-    def to_event_payload(self) -> dict[str, str]:
-        return {
-            "fingerprint": self.fingerprint,
-            "source": self.source,
-            "title": self.title,
-            "reason": self.reason,
-            "suggested_action": self.suggested_action,
-            "match_text": self.match_text,
-            "priority": self.priority,
-        }
+    def to_event_payload(self) -> dict[str, Any]:
+        if self.sensitive:
+            # Redact raw sensitive subject/sender/codes BEFORE forwarding on the event bus (H02).
+            # Keep non-sensitive prefix (e.g. "[work] VIP Mail") so local/push triage stays clear.
+            prefix = "Sensitive Mail"
+            if ":" in self.title:
+                head = self.title.split(":", 1)[0].strip()
+                if head and not is_sensitive_mail_header("", head) and not _INLINE_SECRET_CODE_RE.search(head):
+                    prefix = head
+            payload: dict[str, Any] = {
+                "fingerprint": self.fingerprint,
+                "source": self.source,
+                "title": f"{prefix}: Sensitive email (view locally in /comms inbox)",
+                "reason": "Unread sensitive email — raw sender and subject withheld from automatic forwarding (inspect locally in /comms inbox).",
+                "suggested_action": "Inspect this email locally via `/comms inbox` or your mail client.",
+                "match_text": f"sensitive {self.source} finding {self.source_account or 'default'}",
+                "priority": self.priority,
+                "sensitive": True,
+            }
+        else:
+            payload = {
+                "fingerprint": self.fingerprint,
+                "source": self.source,
+                "title": self.title,
+                "reason": self.reason,
+                "suggested_action": self.suggested_action,
+                "match_text": self.match_text,
+                "priority": self.priority,
+                "sensitive": False,
+            }
+        if self.source_key:
+            payload["external_id"] = self.source_key
+            payload["source_key"] = self.source_key
+        return payload
 
 
 @dataclass(frozen=True)
@@ -247,6 +304,7 @@ class AnalyzeStats:
     filtered_otp: int = 0
     ambiguous_human_mails: tuple[MailEnvelope, ...] = ()
     matched_watch_ids: tuple[int, ...] = ()
+    matched_watch_hits: tuple[tuple[int, str], ...] = ()
 
     def format_summary(self) -> str:
         parts: list[str] = []
@@ -275,10 +333,18 @@ def is_otp_mail_subject(subject: str) -> bool:
 
 def is_sensitive_mail_header(sender: str, subject: str) -> bool:
     """Return True if headers contain sensitive banking/credential/medical terms for privacy gating."""
-    combined = f"{sender or ''} {subject or ''}".strip()
+    combined = " ".join(f"{sender or ''} {subject or ''}".split()).strip()
     if not combined:
         return False
     return bool(_SENSITIVE_HEADER_RE.search(combined))
+
+
+def _is_sensitive_for_forwarding(sender: str, subject: str) -> bool:
+    """Return True if headers contain sensitive content OR an inline verification/OTP code."""
+    if is_sensitive_mail_header(sender, subject):
+        return True
+    subj = " ".join(str(subject or "").split()).strip()
+    return bool(subj and _INLINE_SECRET_CODE_RE.search(subj))
 
 
 def match_watch_item(
@@ -313,7 +379,8 @@ def match_watch_item(
 
 
 def _mail_fp_core(mail: MailEnvelope, *, multi_account: bool = False) -> str:
-    acct = mail.account_label.strip()
+    """Build stable account-aware fingerprint core independent of configured account count (M13)."""
+    acct = (mail.account_label or "").strip().lower() or "default"
     folder = str(getattr(mail, "folder", "INBOX") or "INBOX").strip()
     folder_part = f":{folder.lower()}" if folder and folder.upper() != "INBOX" else ""
     if mail.msg_id:
@@ -321,9 +388,24 @@ def _mail_fp_core(mail: MailEnvelope, *, multi_account: bool = False) -> str:
     else:
         dt_part = mail.received_at.isoformat() if mail.received_at is not None else ""
         id_part = f"{mail.sender.strip().lower()}|{dt_part}|{mail.subject.strip().lower()}"
-    if multi_account and acct:
-        return f"mail:{mail.source_backend}:{acct}{folder_part}:{id_part}"
-    return f"mail:{mail.source_backend}{folder_part}:{id_part}"
+    return f"mail:{mail.source_backend}:{acct}{folder_part}:{id_part}"
+
+
+def _legacy_mail_fp_cores(mail: MailEnvelope) -> tuple[str, ...]:
+    """Return pre-M13 legacy fingerprint cores for seamless upgrade & account-count migration."""
+    acct_raw = (mail.account_label or "").strip()
+    folder = str(getattr(mail, "folder", "INBOX") or "INBOX").strip()
+    folder_part = f":{folder.lower()}" if folder and folder.upper() != "INBOX" else ""
+    if mail.msg_id:
+        id_part = mail.msg_id
+    else:
+        dt_part = mail.received_at.isoformat() if mail.received_at is not None else ""
+        id_part = f"{mail.sender.strip().lower()}|{dt_part}|{mail.subject.strip().lower()}"
+    cands = [f"mail:{mail.source_backend}{folder_part}:{id_part}"]
+    if acct_raw and acct_raw != acct_raw.lower():
+        cands.append(f"mail:{mail.source_backend}:{acct_raw}{folder_part}:{id_part}")
+    canon = _mail_fp_core(mail)
+    return tuple(_sha(c) for c in cands if c != canon)
 
 
 def _extract_email_and_name(raw_from: str) -> tuple[str, str]:
@@ -383,10 +465,13 @@ def make_mail_finding_from_triage(
     on read/archive work identically.
     """
     acct = mail.account_label.strip()
+    acct_norm = acct or "default"
+    folder = str(getattr(mail, "folder", "INBOX") or "INBOX").strip() or "INBOX"
     acct_tag = f"[{acct}] " if (multi_account and acct) else ""
     backend_label = f"{mail.source_backend}/{acct}" if (multi_account and acct) else mail.source_backend
     fp_core = _mail_fp_core(mail, multi_account=multi_account)
-    src_key = f"{acct or 'default'}:{mail.msg_id}" if mail.msg_id else ""
+    src_key = f"{acct_norm}:{mail.msg_id}" if mail.msg_id else ""
+    msg_ts = int(mail.received_at.timestamp()) if mail.received_at is not None else None
     clean_reason = " ".join(str(reason or "").split())[:140] or "Likely needs attention."
     clean_action = (
         " ".join(str(suggested_action or "").split())[:180]
@@ -401,6 +486,12 @@ def make_mail_finding_from_triage(
         match_text=f"unread mail {mail.sender} {mail.subject}",
         source_key=src_key,
         priority="high" if str(priority or "").strip().lower() == "high" else "normal",
+        source_backend=mail.source_backend,
+        source_account=acct_norm,
+        source_folder=folder,
+        message_ts=msg_ts,
+        sensitive=_is_sensitive_for_forwarding(mail.sender, mail.subject),
+        legacy_fingerprints=_legacy_mail_fp_cores(mail),
     )
 
 
@@ -452,6 +543,7 @@ def analyze_comms_with_stats(
     f_otp = 0
     ambiguous_human: list[MailEnvelope] = []
     matched_watch_ids: list[int] = []
+    matched_watch_hits: list[tuple[int, str]] = []
 
     # Declined calendar events must not cause false clashes, overlaps, or upcoming alerts
     active_events = [ev for ev in events if str(ev.response_status or "").strip().lower() != "declined"]
@@ -499,8 +591,16 @@ def analyze_comms_with_stats(
             )
             if is_clash:
                 when_str = ev.start.astimezone(now.tzinfo).strftime("%Y-%m-%d %H:%M")
-                fp_prefix = f"mail_cal:{acct}:" if (multi_account and acct) else "mail_cal:"
-                fp = _sha(f"{fp_prefix}{mail.msg_id or mail.subject}:{ev.event_id or ev.title}")
+                acct_norm = acct.lower() or "default"
+                folder = str(getattr(mail, "folder", "INBOX") or "INBOX").strip() or "INBOX"
+                folder_part = f":{folder.lower()}" if folder.upper() != "INBOX" else ""
+                fp = _sha(f"mail_cal:{mail.source_backend}:{acct_norm}{folder_part}:{mail.msg_id or mail.subject}:{ev.event_id or ev.title}")
+                legacy_cal_fps = [
+                    _sha(f"mail_cal:{mail.msg_id or mail.subject}:{ev.event_id or ev.title}"),
+                ]
+                if acct:
+                    legacy_cal_fps.append(_sha(f"mail_cal:{acct}:{mail.msg_id or mail.subject}:{ev.event_id or ev.title}"))
+                msg_ts = int(mail.received_at.timestamp()) if mail.received_at is not None else None
                 findings.append(CommsFinding(
                     fingerprint=fp,
                     source="mail_calendar",
@@ -514,6 +614,13 @@ def analyze_comms_with_stats(
                     source_key=src_key,
                     expires_at=int(ev.end.timestamp()),
                     priority="high",
+                    source_backend=mail.source_backend,
+                    source_account=acct or "default",
+                    source_folder=folder,
+                    source_event_id=str(ev.event_id or "").strip(),
+                    message_ts=msg_ts,
+                    sensitive=_is_sensitive_for_forwarding(mail.sender, mail.subject),
+                    legacy_fingerprints=tuple(x for x in legacy_cal_fps if x != fp),
                 ))
                 matched_mail_keys.add(mail_key)
                 break
@@ -539,7 +646,9 @@ def analyze_comms_with_stats(
             t_a = a_local.strftime("%Y-%m-%d %H:%M")
             t_b = b_local.strftime("%H:%M") if a_local.date() == b_local.date() else b_local.strftime("%Y-%m-%d %H:%M")
             if gap < timedelta(0):
-                overlap_m = int((-gap).total_seconds() // 60)
+                # Actual interval intersection duration (fixes nested overlap overstatement, M16).
+                overlap_td = min(a.end, b.end) - max(a.start, b.start)
+                overlap_m = max(0, int(overlap_td.total_seconds() // 60))
                 why = f"\"{a.title}\" ({t_a}) and \"{b.title}\" ({t_b}) overlap by {overlap_m} min."
                 label = "Schedule Overlap"
             else:
@@ -595,14 +704,20 @@ def analyze_comms_with_stats(
 
         is_vip = any(vip in sender_low for vip in extra_vips)
         matched_watch = match_watch_item(mail, watch_items)
+        fp_core = _mail_fp_core(mail, multi_account=multi_account)
+        canon_fp = _sha(fp_core)
         if matched_watch is not None and matched_watch.get("id") is not None:
             try:
                 wid = int(matched_watch["id"])
                 if wid not in matched_watch_ids:
                     matched_watch_ids.append(wid)
+                hit_pair = (wid, canon_fp)
+                if hit_pair not in matched_watch_hits:
+                    matched_watch_hits.append(hit_pair)
             except (TypeError, ValueError):
                 pass
-        if not is_vip and matched_watch is None:
+        is_security_incident = bool(_SECURITY_INCIDENT_RE.search(mail.subject))
+        if not is_vip and matched_watch is None and not is_security_incident:
             if is_otp_mail_subject(mail.subject):
                 f_otp += 1
                 continue
@@ -627,6 +742,7 @@ def analyze_comms_with_stats(
             cal_match is not None
             and not is_updated_invite
             and matched_watch is None
+            and not is_security_incident
             and cal_match.response_status in {"accepted", "declined"}
         ):
             # Already accepted (or explicitly declined) in calendar and NOT an updated invite -> zero duplicate noise!
@@ -634,7 +750,9 @@ def analyze_comms_with_stats(
             continue
 
         is_appointment = bool(_APPOINTMENT_MAIL_RE.search(mail.subject))
-        if is_updated_invite:
+        if is_security_incident:
+            action = "Verify this account security alert immediately in your mail client or account settings."
+        elif is_updated_invite:
             action = "Calendar invitation was updated — review the new time, location, or details."
         elif cal_match is not None:
             action = "Already on your calendar — just review or RSVP if needed."
@@ -643,6 +761,8 @@ def analyze_comms_with_stats(
         else:
             action = "Ask your assistant to summarize, draft a reply, or set a follow-up reminder."
 
+        acct_norm = acct or "default"
+        folder = str(getattr(mail, "folder", "INBOX") or "INBOX").strip() or "INBOX"
         acct_tag = f"[{acct}] " if (multi_account and acct) else ""
         backend_label = f"{mail.source_backend}/{acct}" if (multi_account and acct) else mail.source_backend
         if matched_watch is not None:
@@ -653,15 +773,19 @@ def analyze_comms_with_stats(
                 f"\"{watch_desc}\" (via {backend_label}, left unread)."
             )
             prio = "high"
+        elif is_security_incident:
+            prefix = "Security Alert"
+            reason_line = f"Security alert email from {_short_sender(mail.sender)} (via {backend_label}, left unread)."
+            prio = "high"
         else:
             prefix = "VIP Mail" if is_vip else "Important Mail"
             vip_note = " (VIP sender)" if is_vip else ""
             reason_line = f"Unread email from {_short_sender(mail.sender)}{vip_note} (via {backend_label}, left unread)."
             prio = "high" if is_vip else "normal"
-        fp_core = _mail_fp_core(mail, multi_account=multi_account)
-        src_key = f"{acct or 'default'}:{mail.msg_id}" if mail.msg_id else ""
+        src_key = f"{acct_norm}:{mail.msg_id}" if mail.msg_id else ""
+        msg_ts = int(mail.received_at.timestamp()) if mail.received_at is not None else None
         findings.append(CommsFinding(
-            fingerprint=_sha(fp_core),
+            fingerprint=canon_fp,
             source="mail",
             title=f"{acct_tag}{prefix}: {mail.subject[:95] or '(No Subject)'}",
             reason=reason_line,
@@ -669,6 +793,12 @@ def analyze_comms_with_stats(
             match_text=f"unread mail {mail.sender} {mail.subject}",
             source_key=src_key,
             priority=prio,
+            source_backend=mail.source_backend,
+            source_account=acct_norm,
+            source_folder=folder,
+            message_ts=msg_ts,
+            sensitive=_is_sensitive_for_forwarding(mail.sender, mail.subject),
+            legacy_fingerprints=_legacy_mail_fp_cores(mail),
         ))
 
     return findings, AnalyzeStats(
@@ -679,6 +809,7 @@ def analyze_comms_with_stats(
         filtered_otp=f_otp,
         ambiguous_human_mails=tuple(ambiguous_human),
         matched_watch_ids=tuple(matched_watch_ids),
+        matched_watch_hits=tuple(matched_watch_hits),
     )
 
 

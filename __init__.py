@@ -43,43 +43,144 @@ from .tools import (
     build_comms_rules_handler,
 )
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
+
+
+def _uses_native_idle_task(interval_hours: float) -> bool:
+    """Return True for whole-hour intervals >= 1.0h that Hermes's hourly idle_task can schedule accurately (A13/A14).
+
+    Sub-hour intervals (< 1.0h) and fractional-hour intervals (e.g. 1.5h, 2.5h) run via the exact
+    background poller because Hermes's native ``register_idle_task`` has a 1.0h floor and no public
+    sub-hour idle-time API.
+    """
+    h = float(interval_hours)
+    return h >= 1.0 and abs(h - round(h)) < 1e-6
+
+
+class _PeriodicCadenceGate:
+    """Reconciles native idle-task ticks and the periodic poller against live ``interval_hours`` (M07).
+
+    Guarantees live changes both below and above 1h (e.g. 0.5h -> 6h, 6h -> 1h -> 0.5h) are
+    honored promptly without duplicate scans, while IMAP IDLE wakes remain independent.
+    """
+
+    def __init__(
+        self,
+        *,
+        get_config: Any,
+        run_scan: Any,
+        monotonic: Any = time.monotonic,
+    ) -> None:
+        self._get_config = get_config
+        self._run_scan = run_scan
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._last_scan_mono: float = float(self._monotonic())
+
+    def seconds_until_due(self) -> float:
+        try:
+            cfg = self._get_config()
+            target_sec = max(300.0, float(cfg.interval_hours) * 3600.0)
+        except Exception:
+            target_sec = 1800.0
+        with self._lock:
+            elapsed = float(self._monotonic()) - self._last_scan_mono
+        return max(0.0, target_sec - elapsed)
+
+    def maybe_run(self, _run: Any = None, *, source: str = "poller") -> Any:
+        try:
+            cfg = self._get_config()
+        except Exception:
+            return None
+        if cfg.is_off:
+            return None
+        # R13/A13/A14: Whole-hour intervals >= 1.0h belong to Hermes's native idle_task so min_idle_hours
+        # is honored; sub-hour (< 1.0h) and fractional-hour (e.g. 1.5h, 2.5h) intervals run on exact
+        # wall-clock cadence via the background poller while sharing this lock to prevent duplicates.
+        if source == "poller" and _uses_native_idle_task(float(cfg.interval_hours)):
+            return None
+        target_sec = max(300.0, float(cfg.interval_hours) * 3600.0)
+        now = float(self._monotonic())
+        with self._lock:
+            elapsed = now - self._last_scan_mono
+            if elapsed < (target_sec - 0.5):
+                return None
+            self._last_scan_mono = now
+        return self._run_scan(_run)
+
+    def poll_wait_hint(self, *, idle_poll_seconds: float = 60.0) -> tuple[str, float]:
+        """Return ``(action, sleep_seconds)`` for the poller loop without ever busy-looping (R02/R13/A14).
+
+        ``action`` is one of ``'run'``, ``'sleep'``, ``'off'``, ``'defer_idle'``, or ``'error'``.
+        """
+        try:
+            cfg = self._get_config()
+        except Exception:
+            return "error", 0.0
+        if cfg.is_off:
+            return "off", max(1.0, float(idle_poll_seconds))
+        if _uses_native_idle_task(float(cfg.interval_hours)):
+            return "defer_idle", max(1.0, float(idle_poll_seconds))
+        target_sec = max(300.0, float(cfg.interval_hours) * 3600.0)
+        with self._lock:
+            elapsed = float(self._monotonic()) - self._last_scan_mono
+        remaining = max(0.0, target_sec - elapsed)
+        if remaining > 0.5:
+            return "sleep", remaining
+        return "run", 0.0
+
+
+def _run_periodic_poller_loop(
+    cadence_gate: _PeriodicCadenceGate,
+    stop_event: Any,
+    *,
+    max_sleep_seconds: float = 300.0,
+    idle_poll_seconds: float = 60.0,
+    initial_error_backoff: float = 5.0,
+    max_error_backoff: float = 300.0,
+) -> None:
+    """Interruptible sub-hour poller loop with bounded error backoff and zero busy-looping (R02/R13)."""
+    err_backoff = max(1.0, float(initial_error_backoff))
+    max_err = max(err_backoff, float(max_error_backoff))
+    while not stop_event.is_set():
+        action, hint = cadence_gate.poll_wait_hint(idle_poll_seconds=idle_poll_seconds)
+        if action == "error":
+            if stop_event.wait(err_backoff):
+                return
+            err_backoff = min(max_err, err_backoff * 2.0)
+            continue
+        if action in {"off", "defer_idle", "sleep"}:
+            err_backoff = max(1.0, float(initial_error_backoff))
+            delay = min(max(0.5, float(hint)), max(1.0, float(max_sleep_seconds)))
+            if stop_event.wait(delay):
+                return
+            continue
+        if stop_event.is_set():
+            return
+        try:
+            ran = cadence_gate.maybe_run(source="poller")
+            err_backoff = max(1.0, float(initial_error_backoff))
+            if ran is None:
+                # Defensive guard: if config flipped to off/>=1h right between hint & run, never spin.
+                if stop_event.wait(min(max(1.0, float(idle_poll_seconds)), max(1.0, float(max_sleep_seconds)))):
+                    return
+        except Exception:
+            if stop_event.wait(err_backoff):
+                return
+            err_backoff = min(max_err, err_backoff * 2.0)
 
 
 def _start_periodic_poller(
-    controller: CommsController,
-    get_config: Any,
+    cadence_gate: _PeriodicCadenceGate,
     stop_event: threading.Event,
 ) -> threading.Thread:
-    """Lightweight daemon poller for sub-1h scan cadences (e.g. 0.5h / 30 min).
-
-    Hermes's native ``register_idle_task`` floors intervals to ``MIN_INTERVAL_HOURS = 1.0``.
-    Sleeps in <= 300s slices and re-reads ``interval_hours`` on each wake so live
-    ``/comms interval`` changes take effect promptly without touching ``cron/jobs.json``.
-    """
-    def _loop() -> None:
-        last_tick = time.monotonic()
-        while not stop_event.is_set():
-            try:
-                cfg = get_config()
-                target_sec = max(300.0, float(cfg.interval_hours) * 3600.0)
-            except Exception:
-                target_sec = 1800.0
-            elapsed = time.monotonic() - last_tick
-            remaining = target_sec - elapsed
-            if remaining > 0:
-                if stop_event.wait(min(remaining, 300.0)):
-                    return
-                continue
-            last_tick = time.monotonic()
-            try:
-                cur = get_config()
-                if not cur.is_off and float(cur.interval_hours) < 1.0:
-                    controller.run_idle_tick()
-            except Exception:
-                pass
-
-    t = threading.Thread(target=_loop, name="hermes-lookout-comms-poller", daemon=True)
+    """Lightweight daemon poller for sub-hour intervals (< 1h) with zero busy-looping (M07/R02/R13)."""
+    t = threading.Thread(
+        target=_run_periodic_poller_loop,
+        args=(cadence_gate, stop_event),
+        name="hermes-lookout-comms-poller",
+        daemon=True,
+    )
     t.start()
     return t
 
@@ -101,14 +202,17 @@ def register(ctx: Any) -> None:
     # Pin data_dir at register() time so background threads never drift across profiles
     store = CommsStore(data_dir=resolve_default_data_dir())
 
-    def _in_scope(fn: Any) -> Any:
-        return run_in_profile_secret_scope(fn, profile_home=profile_home)
+    def _in_scope_cfg(fn: Any) -> Any:
+        return run_in_profile_secret_scope(fn, profile_home=profile_home, require_secret_scope=False)
+
+    def _in_scope_cred(fn: Any) -> Any:
+        return run_in_profile_secret_scope(fn, profile_home=profile_home, require_secret_scope=True)
 
     def _get_config() -> CommsConfig:
-        return _in_scope(lambda: read_comms_config_from_ctx(ctx))
+        return _in_scope_cfg(lambda: read_comms_config_from_ctx(ctx))
 
     def _set_config(key: str, value: Any) -> None:
-        _in_scope(lambda: ctx.set_config(key, value))
+        _in_scope_cfg(lambda: ctx.set_config(key, value))
 
     def _profile_name() -> str:
         try:
@@ -122,12 +226,18 @@ def register(ctx: Any) -> None:
         except Exception:
             return False
 
+    stop_event = threading.Event()
+
     def _emit_finding(payload: dict[str, Any]) -> int:
+        if stop_event.is_set():
+            return 0
         if hasattr(ctx, "emit"):
             return _coerce_emit_count(ctx.emit("finding", payload))
         return 0
 
     def _emit_resolve(payload: dict[str, Any]) -> int:
+        if stop_event.is_set():
+            return 0
         if hasattr(ctx, "emit"):
             return _coerce_emit_count(ctx.emit("resolve", payload))
         return 0
@@ -135,13 +245,15 @@ def register(ctx: Any) -> None:
     controller_holder: list[CommsController] = []
 
     def _on_realtime_new_mail() -> None:
+        if stop_event.is_set():
+            return
         if controller_holder:
-            _in_scope(controller_holder[0].run_idle_tick)
+            _in_scope_cred(controller_holder[0].run_idle_tick)
 
     idle_manager = MultiImapIdleManager(
         get_mail_config=lambda: _get_config().mail,
         on_new_mail=_on_realtime_new_mail,
-        cred_resolver=lambda mcfg: _in_scope(lambda: resolve_imap_credentials(mcfg)),
+        cred_resolver=lambda mcfg: _in_scope_cred(lambda: resolve_imap_credentials(mcfg)),
     )
 
     def _sync_realtime() -> None:
@@ -213,7 +325,10 @@ def register(ctx: Any) -> None:
         llm_triage_caller=_llm_triage_caller,
         llm_triage_batch_caller=_llm_triage_batch_caller,
         has_llm_provider=_has_llm_provider,
-        scope_runner=_in_scope,
+        scope_runner=_in_scope_cfg,
+        cred_scope_runner=_in_scope_cred,
+        stop_background=lambda: (stop_event.set(), idle_manager.stop(join_timeout=2.0)),
+        ack_required=hasattr(ctx, "subscribe"),
     )
     controller_holder.append(controller)
 
@@ -253,33 +368,59 @@ def register(ctx: Any) -> None:
         handler_fn=controller.handle_cli,
     )
 
-    stop_event = threading.Event()
+    if hasattr(ctx, "subscribe"):
+        def _on_core_ack(*args: Any, **kwargs: Any) -> None:
+            if stop_event.is_set():
+                return
+            payload: Any = None
+            if kwargs and any(k in kwargs for k in ("kind", "status", "fingerprint", "fingerprints")):
+                payload = dict(kwargs)
+            elif isinstance(kwargs.get("payload"), dict):
+                payload = kwargs["payload"]
+            else:
+                for arg in reversed(args):
+                    if isinstance(arg, dict):
+                        payload = arg
+                        break
+            if isinstance(payload, dict):
+                controller.handle_core_ack(payload)
+
+        try:
+            ctx.subscribe("hermes-lookout:ack", _on_core_ack)
+        except Exception:
+            pass
+
     poller_thread: threading.Thread | None = None
-    init_cfg = _get_config()
 
     if hasattr(ctx, "register_idle_task"):
-        # Native Hermes idle task handles >= 1.0h schedules; for < 1.0h (e.g. 0.5h),
-        # our cleanly unloadable daemon poller runs at the exact sub-hour interval.
-        def _idle_tick(_run: Any = None) -> Any:
-            if float(_get_config().interval_hours) < 1.0:
-                return None
-            return controller.run_idle_tick(_run)
+        cadence_gate = _PeriodicCadenceGate(
+            get_config=_get_config,
+            run_scan=controller.run_idle_tick,
+        )
 
+        def _idle_tick(_run: Any = None) -> Any:
+            if stop_event.is_set():
+                return None
+            return cadence_gate.maybe_run(_run, source="idle_task")
+
+        # Register native idle task at 1.0h floor; shared _PeriodicCadenceGate enforces exact live
+        # interval_hours both < 1h and >= 1h without duplicate scans (M07).
         ctx.register_idle_task(
             "comms_scan",
             _idle_tick,
-            interval_hours=max(1.0, float(init_cfg.interval_hours)),
-            min_idle_hours=max(0.05, float(init_cfg.min_idle_hours)),
+            interval_hours=1.0,
+            min_idle_hours=max(0.05, float(_get_config().min_idle_hours)),
             first_run="defer",
         )
-        poller_thread = _start_periodic_poller(controller, _get_config, stop_event)
+        poller_thread = _start_periodic_poller(cadence_gate, stop_event)
         _sync_realtime()
 
     def _cleanup() -> None:
         stop_event.set()
+        controller.shutdown()
         idle_manager.stop(join_timeout=2.0)
         if poller_thread is not None and poller_thread.is_alive():
             poller_thread.join(timeout=2.0)
-        store.close()
+        store.shutdown()
 
     ctx.on_unload(_cleanup)
